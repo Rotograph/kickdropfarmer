@@ -1,0 +1,35 @@
+{
+  "data": [
+    {
+      "id": "ch-daily",
+      "name": "Daily Reward",
+      "recurrence": "daily",
+      "status": "claimable",
+      "contributes_to_streak": true,
+      "condition": {"threshold": 30, "progress": 30},
+      "active_period": {"ends_at": "2026-01-05T00:00:00Z"}
+    },
+    {
+      "id": "ch-sunset",
+      "name": "Sunset Reward Case",
+      "recurrence": "one_off",
+      "status": "claimable",
+      "contributes_to_streak": false,
+      "condition": {"threshold": 1, "progress": 1}
+    },
+    {
+      "id": "ch-wait",
+      "name": "Watch 60 minutes",
+      "recurrence": "daily",
+      "status": "in_progress",
+      "condition": {"threshold": 60, "progress": 10}
+    },
+    {
+      "id": "ch-done",
+      "name": "Yesterday",
+      "recurrence": "daily",
+      "status": "claimed",
+      "condition": {"threshold": 30, "progress": 30}
+    }
+  ]
+}

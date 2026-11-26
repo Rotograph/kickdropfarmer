@@ -1,0 +1,45 @@
+[project]
+name = "kickdropfarmer"
+version = "2.6.1"
+description = "Kick drops miner with a web dashboard, for Docker"
+requires-python = ">=3.12"
+dependencies = [
+    "aiohttp>=3.9",
+    "curl_cffi>=0.17,<0.18",
+    "fastapi>=0.110",
+    "python-socketio>=5.11,<6",
+    "uvicorn[standard]>=0.27",
+]
+
+[dependency-groups]
+dev = ["httpx", "pytest", "pytest-asyncio", "ruff"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["docs"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "SIM", "C4", "C90", "PLR0911", "PLR0912", "PLR0915", "PLR0917", "PLW"]
+# PLW2901: the `item = _dict(item)` normalization of Kick JSON is deliberate.
+ignore = ["E501", "PLW2901"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["PLR0917"]
+
+[tool.ruff.lint.isort]
+lines-after-imports = 2
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]

@@ -1,0 +1,22 @@
+{
+ "data": [
+  {
+   "id": "01M4QAHE05CXQ1G5SQ2YGSGNM2",
+   "progress_units": 30,
+   "rewards": [
+    {
+     "id": "01M4Q9XRH2AWAHZN8NE1BSAYPX",
+     "claimed": false,
+     "progress": 0.5,
+     "required_units": 60
+    },
+    {
+     "id": "01M4Q9Z94B6DBR0C9ZVKQ5F8QN",
+     "claimed": true,
+     "progress": 1.0,
+     "required_units": 120
+    }
+   ]
+  }
+ ]
+}

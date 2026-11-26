@@ -1,0 +1,8 @@
+{
+  "data": {
+    "reveal_type": "instant",
+    "winner": {"id": 7, "rarity": "legendary", "card_url": "https://images.kick.com/card7.png"},
+    "consolation": {"watch_time_minutes": 15, "next_level_badge": null},
+    "roulette": [{"id": 7, "item_url": "https://images.kick.com/i7.png"}]
+  }
+}

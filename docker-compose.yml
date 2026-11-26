@@ -1,0 +1,21 @@
+services:
+  kickdropfarmer:
+    image: ghcr.io/rotograph/kickdropfarmer:latest
+    # To build from source instead, replace the image line above with: build: .
+    container_name: kickdropfarmer
+    hostname: kickdropfarmer  # the Chromium profile lock records the hostname
+    init: true
+    stop_grace_period: 30s
+    shm_size: 256m
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/app/data
+      - ./browser:/app/browser
+      - ./logs:/app/logs
+    environment:
+      # Set this to the time zone of the internet connection you sign in from.
+      - TZ=UTC
+      # Needed when the dashboard is opened by hostname instead of IP.
+      # - PUBLIC_BASE_URL=http://your-server:8080
+    restart: unless-stopped

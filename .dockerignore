@@ -1,0 +1,14 @@
+.git
+.venv
+data
+browser
+logs
+tests
+docs
+scripts
+**/__pycache__
+.pytest_cache
+.ruff_cache
+*.md
+!README.md
+!THIRD_PARTY_NOTICES.md

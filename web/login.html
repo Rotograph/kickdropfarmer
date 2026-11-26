@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<!-- Ported from rangermix/TwitchDropsMiner (MIT), web/login.html at c04eabc. -->
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark light">
+    <title>Unlock dashboard - KickDropFarmer</title>
+    <meta name="theme-color" content="#08090a" media="(prefers-color-scheme: dark)">
+    <meta name="theme-color" content="#f1f4f1" media="(prefers-color-scheme: light)">
+    <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+    <link rel="stylesheet" href="/static/styles.css?v=__APP_VERSION__">
+    <script src="/static/auth.js?v=__APP_VERSION__" defer></script>
+</head>
+<body class="auth-page">
+    <main class="auth-card">
+        <div class="brand">
+            <svg width="28" height="28" viewBox="0 0 256 256" aria-hidden="true"><rect width="256" height="256" rx="56" fill="#04140a"/><g transform="translate(128 128) scale(0.8) translate(-128 -128)"><path fill="#53fc18" d="M9,56H43V200H9Z M43,73.4L57,56H101L43,128Z M62,200L30.6,143.4L53.6,114.8L101,200Z"/><path fill="#53fc18" fill-rule="evenodd" d="M115,56H175A72,72 0 0 1 175,200H115Z M179,86L201.5,125A26,26 0 1 1 156.5,125Z"/></g></svg>
+            <h1>KickDropFarmer</h1>
+        </div>
+        <h2 data-auth-text="login_title">Unlock dashboard</h2>
+        <form id="web-auth-login" class="auth-form">
+            <label for="web-auth-password" data-auth-text="password">Password</label>
+            <input id="web-auth-password" name="password" type="password" autocomplete="current-password"
+                maxlength="1024" required autofocus aria-describedby="web-auth-result">
+            <label class="auth-remember"><input id="web-auth-remember" type="checkbox">
+                <span data-auth-text="remember">Remember me for 30 days</span>
+            </label>
+            <button type="submit" data-auth-text="login">Log in</button>
+            <p id="web-auth-result" class="error" role="alert"></p>
+        </form>
+    </main>
+</body>
+</html>

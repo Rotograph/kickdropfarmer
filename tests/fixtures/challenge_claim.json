@@ -1,0 +1,18 @@
+{
+  "data": {
+    "challenge_id": "ch-sunset",
+    "reveal_type": "roulette",
+    "winner": {
+      "id": "w1",
+      "rarity": "rare",
+      "card_url": "https://images.kick.com/card.png",
+      "thumbnail_url": "https://images.kick.com/thumb.png",
+      "watch_time": {"watch_time_minutes": 30, "next_level_badge": "badge-2"}
+    },
+    "roulette": [
+      {"id": "w0", "item_url": "https://images.kick.com/w0.png"},
+      {"id": "w1", "item_url": "https://images.kick.com/w1.png"},
+      {"id": "w2", "item_url": "https://images.kick.com/w2.png"}
+    ]
+  }
+}

@@ -1,0 +1,22 @@
+{
+ "id": 26869410,
+ "slug": "absi",
+ "user": {
+  "username": "Absi"
+ },
+ "livestream": {
+  "id": 132431269,
+  "is_live": true,
+  "session_title": "Ranked grind, drops on",
+  "viewer_count": 1234,
+  "thumbnail": {
+   "url": "https://stream.kick.com/thumbnails/livestream/132431269/thumb0/video_thumbnail.jpg"
+  },
+  "categories": [
+   {
+    "id": 957,
+    "name": "PUBG Mobile"
+   }
+  ]
+ }
+}

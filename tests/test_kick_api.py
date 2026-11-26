@@ -1,0 +1,153 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from src.kick.api import KickAPI
+from src.kick.http import AuthError, KickError
+from src.kick.models import Campaign, Reward
+
+
+FIX = Path(__file__).parent / "fixtures"
+
+
+class FakeHTTP:
+    def __init__(self, replies):
+        self.replies = replies
+        self.posts = []
+        self.gets = []
+        self.extras = []  # the extra headers of each call, in order
+        self.retries = []
+
+    async def get_json(self, url, *, auth=False, extra=None):
+        self.gets.append((url, auth, extra))
+        for prefix, reply in self.replies.items():
+            if url.startswith(prefix):
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+        raise AssertionError(url)
+
+    async def post_json(self, url, body, *, auth=False, extra=None, retry=True):
+        self.posts.append((url, body, auth))
+        self.extras.append(extra)
+        self.retries.append(retry)
+        reply = self.replies[url]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def campaign():
+    return Campaign(
+        "c1", "C", "active", None, None, 7, "G", "", [Reward("r1", "R", "", 60, 1.0)], []
+    )
+
+
+async def test_claim_success():
+    http = FakeHTTP(
+        {"https://web.kick.com/api/v1/drops/claim": {"message": "Success", "data": {"id": "x"}}}
+    )
+    result = await KickAPI(http).claim(campaign(), campaign().rewards[0])
+    assert result.ok
+    assert http.posts == [
+        ("https://web.kick.com/api/v1/drops/claim", {"reward_id": "r1", "campaign_id": "c1"}, True)
+    ]
+
+
+async def test_claim_needs_link():
+    err = KickError(400, '{"message":"link","connect_url":"https://example.test/link"}')
+    http = FakeHTTP({"https://web.kick.com/api/v1/drops/claim": err})
+    result = await KickAPI(http).claim(campaign(), campaign().rewards[0])
+    assert not result.ok and result.connect_url == "https://example.test/link"
+    assert result.status == 400
+
+
+async def test_viewer_token():
+    http = FakeHTTP({"https://websockets.kick.com/viewer/v1/token": {"data": {"token": "abc"}}})
+    assert await KickAPI(http).viewer_token() == "abc"
+
+
+async def test_viewer_token_missing_raises():
+    http = FakeHTTP({"https://websockets.kick.com/viewer/v1/token": {"data": {}}})
+    with pytest.raises(KickError):
+        await KickAPI(http).viewer_token()
+
+
+async def test_live_in_category_url():
+    http = FakeHTTP(
+        {
+            "https://web.kick.com/api/v1/livestreams?limit=24&sort=viewer_count_desc&category_id=7": {
+                "data": {"livestreams": [{"channel": {"slug": "a"}}]}
+            }
+        }
+    )
+    assert [c.slug for c in await KickAPI(http).live_in_category(7)] == ["a"]
+
+
+@pytest.mark.parametrize("payload", [{"data": None}, {"data": []}])
+async def test_viewer_token_bad_data_raises_kick_error(payload):
+    http = FakeHTTP({"https://websockets.kick.com/viewer/v1/token": payload})
+    with pytest.raises(KickError):
+        await KickAPI(http).viewer_token()
+
+
+async def test_claim_auth_error_propagates():
+    http = FakeHTTP({"https://web.kick.com/api/v1/drops/claim": AuthError(401)})
+    with pytest.raises(AuthError):
+        await KickAPI(http).claim(campaign(), campaign().rewards[0])
+
+
+async def test_followed_reads_first_page_with_auth():
+    seen = []
+
+    class HTTP(FakeHTTP):
+        async def get_json(self, url, *, auth=False):
+            seen.append((url, auth))
+            return {"channels": [{"channel_slug": "a"}]}
+
+    assert await KickAPI(HTTP({})).followed() == {"a"}
+    assert seen == [("https://kick.com/api/v2/channels/followed", True)]
+
+
+CHALLENGES = "https://web.kick.com/api/v1/gamification/challenges"
+APP_PLATFORM = {"x-app-platform": "web"}
+
+
+async def test_challenges_are_read_with_auth_and_the_platform_header():
+    http = FakeHTTP({CHALLENGES: json.loads((FIX / "challenges.json").read_text())})
+    items = await KickAPI(http).challenges()
+    assert [c.id for c in items] == ["ch-daily", "ch-sunset", "ch-wait", "ch-done"]
+    assert http.gets == [(CHALLENGES, True, APP_PLATFORM)]
+
+
+async def test_claim_challenge_posts_without_a_body_and_returns_the_reward():
+    url = f"{CHALLENGES}/ch-sunset/claim"
+    http = FakeHTTP({url: json.loads((FIX / "challenge_claim.json").read_text())})
+    reward = await KickAPI(http).claim_challenge("ch-sunset")
+    assert reward.rarity == "rare"
+    assert http.posts == [(url, None, True)]
+    assert http.extras == [APP_PLATFORM]
+    assert http.retries == [False]  # opening a case cannot be undone: no automatic repeat
+
+
+async def test_claim_challenge_keeps_an_id_inside_its_path_segment():
+    http = FakeHTTP({f"{CHALLENGES}/a%2F..%2Fb%3Fx/claim": {"data": {"reveal_type": "instant"}}})
+    assert (await KickAPI(http).claim_challenge("a/../b?x")).text == "see kick.com"
+
+
+@pytest.mark.parametrize(
+    "reply", [{"message": "already claimed"}, {"data": None}, {"data": {}}, "<html>", None]
+)
+async def test_claim_challenge_without_a_success_shape_is_none(reply):
+    http = FakeHTTP({f"{CHALLENGES}/c/claim": reply})
+    assert await KickAPI(http).claim_challenge("c") is None
+
+
+@pytest.mark.parametrize("error", [AuthError(401), KickError(404), KickError(500)])
+async def test_challenge_errors_propagate(error):
+    http = FakeHTTP({CHALLENGES: error, f"{CHALLENGES}/c/claim": error})
+    with pytest.raises(type(error)):
+        await KickAPI(http).challenges()
+    with pytest.raises(type(error)):
+        await KickAPI(http).claim_challenge("c")

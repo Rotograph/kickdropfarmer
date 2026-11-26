@@ -1,0 +1,386 @@
+{
+ "data": [
+  {
+   "channels": [],
+   "connect_url": "",
+   "created_at": "2026-04-28T00:18:34.058846Z",
+   "ends_at": "2026-05-06T00:00:00Z",
+   "id": "01KQ8Q7CY3HF58ZQAF7EMG208E",
+   "name": "ED'S DROP",
+   "organization": {
+    "email_notification": false,
+    "id": "01KMEZECC7J84MM299GH89Y8W4",
+    "logo_url": "https://ext.kick.com/drops/organization/kickdrops.png",
+    "name": "KICK",
+    "restricted": false,
+    "url": "https://about.kick.com/"
+   },
+   "rewards": [
+    {
+     "category_id": 0,
+     "id": "01KQ8PJRYMCV37T6R06PNMKCH0",
+     "image_url": "drops/reward-image/01kq8pjrymcv37t6r06pnmkch0-01kq8pjrymcv37t6r06ss5xb3s.png",
+     "name": "x1 entry",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 60
+    },
+    {
+     "category_id": 0,
+     "id": "01KQ8PM37SSXJHNFVTR3HEPCBF",
+     "image_url": "drops/reward-image/01kq8pm37ssxjhnfvtr3hepcbf-01kq8pm37ssxjhnfvtr59n5vez.png",
+     "name": "x1 entry",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 120
+    },
+    {
+     "category_id": 0,
+     "id": "01KQ8PMMVB2H99JFG4W8NQAYDC",
+     "image_url": "drops/reward-image/01kq8pmmvb2h99jfg4w8nqaydc-01kq8pmmvb2h99jfg4w8yvrhs1.png",
+     "name": "x1 entry",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 180
+    },
+    {
+     "category_id": 0,
+     "id": "01KQ8PN3V5GT7DD19VY68MSP8C",
+     "image_url": "drops/reward-image/01kq8pn3v5gt7dd19vy68msp8c-01kq8pn3v5gt7dd19vy7byfjdv.png",
+     "name": "x1 entry",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 240
+    },
+    {
+     "category_id": 0,
+     "id": "01KQ8PRQ913JMQXXYES854N4R4",
+     "image_url": "drops/reward-image/01kq8prq913jmqxxyes854n4r4-01kq8prq913jmqxxyesb6x7nf1.png",
+     "name": "x5 entries",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 300
+    },
+    {
+     "category_id": 0,
+     "id": "01KQ8PTD4D6N606D5VNG9MVQS5",
+     "image_url": "drops/reward-image/01kq8ptd4d6n606d5vng9mvqs5-01kq8ptd4d6n606d5vnky41y1k.png",
+     "name": "x10 entries",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 600
+    },
+    {
+     "category_id": 0,
+     "id": "01KQ8PV1YEW3CQVPKVDZC3B5BR",
+     "image_url": "drops/reward-image/01kq8pv1yew3cqvpkvdzc3b5br-01kq8pv1yew3cqvpkve25gjgkd.png",
+     "name": "x10 entries",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 900
+    },
+    {
+     "category_id": 0,
+     "id": "01KQ8PVMJC5Y7KZJZPYXA60F9Q",
+     "image_url": "drops/reward-image/01kq8pvmjc5y7kzjzpyxa60f9q-01kq8pvmjc5y7kzjzpyzsq5atf.png",
+     "name": "x10 entries",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 1200
+    },
+    {
+     "category_id": 0,
+     "id": "01KQ8PW100F6CR866V0EE612RT",
+     "image_url": "drops/reward-image/01kq8pw100f6cr866v0ee612rt-01kq8pw100f6cr866v0fedq5jp.png",
+     "name": "x10 entries",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 1500
+    },
+    {
+     "category_id": 0,
+     "id": "01KQ8PWJJ9YR0GJPEJ392N3KQ8",
+     "image_url": "drops/reward-image/01kq8pwjj9yr0gjpej392n3kq8-01kq8pwjj9yr0gjpej3ahgktk4.png",
+     "name": "x10 entries",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 1800
+    },
+    {
+     "category_id": 0,
+     "id": "01KQ8PWYR0P43QDDZZJ147THSW",
+     "image_url": "drops/reward-image/01kq8pwyr0p43qddzzj147thsw-01kq8pwyr0p43qddzzj24r4zyg.png",
+     "name": "x10 entries",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 2100
+    }
+   ],
+   "rule": {
+    "id": 1,
+    "name": "Watch to redeem"
+   },
+   "starts_at": "2026-04-29T00:00:00Z",
+   "status": "expired",
+   "updated_at": "2026-04-28T02:15:28.368488Z",
+   "url": "https://about.kick.com/news-and-press/7-kicks-drop-is-here-watch-earn-entries-and-win-kicks"
+  },
+  {
+   "category": {
+    "banner_image_url": "",
+    "id": 13,
+    "image_url": "https://files.kick.com/images/subcategories/13/banner/coajjj.jpg",
+    "name": "Rust",
+    "slug": "rust"
+   },
+   "channels": [
+    {
+     "banner_picture_url": "https://files.kick.com/images/channel/6843639/banner_image/default-banner-2.jpg",
+     "description": "",
+     "id": 6843639,
+     "slug": "kick",
+     "user": {
+      "id": 6937907,
+      "profile_picture": "https://files.kick.com/images/user/6937907/profile_image/conversion/80a89cbd-7052-49cd-b710-16778899bd86-medium.webp",
+      "username": "KICK"
+     }
+    }
+   ],
+   "connect_url": "https://kick.facepunch.com",
+   "created_at": "2026-06-02T19:11:58.655604Z",
+   "ends_at": "2026-06-15T03:00:00Z",
+   "id": "01KT4VZWMRS0DS4KC2PNXE63ED",
+   "name": "Kick + Rust Wallpaper Pack",
+   "organization": {
+    "email_notification": false,
+    "id": "01K6WKP5BBMPZJ89G5Y7QK1E9P",
+    "logo_url": "https://ext.cdn.kick.com/drops/organization/facepunchdrops.png",
+    "name": "Facepunch Studios",
+    "restricted": false,
+    "url": "https://kick.facepunch.com"
+   },
+   "rewards": [
+    {
+     "category_id": 13,
+     "id": "01KT4V2H4STV35E91NAA9NJWSC",
+     "image_url": "drops/reward-image/01kt4v2h4stv35e91naa9njwsc-01kt4v2h4stv35e91nabzqrxwz.png",
+     "name": "Kick + Rust Wallpaper Pattern",
+     "organization_id": "01K6WKP5BBMPZJ89G5Y7QK1E9P",
+     "required_units": 120
+    },
+    {
+     "category_id": 13,
+     "id": "01KT4V3V0A3EHQQFVMKYR68YXY",
+     "image_url": "drops/reward-image/01kt4v3v0a3ehqqfvmkyr68yxy-01kt4v3v0a3ehqqfvmkzyz25d4.png",
+     "name": "Kick + Rust Wallpaper Logo",
+     "organization_id": "01K6WKP5BBMPZJ89G5Y7QK1E9P",
+     "required_units": 60
+    }
+   ],
+   "rule": {
+    "id": 1,
+    "name": "Watch to redeem"
+   },
+   "starts_at": "2026-06-11T19:45:00Z",
+   "status": "expired",
+   "updated_at": "2026-06-03T16:20:21.583817Z",
+   "url": "https://kick.facepunch.com/"
+  },
+  {
+   "category": {
+    "banner_image_url": "",
+    "id": 14374,
+    "image_url": "https://files.kick.com/images/subcategories/14374/banner/994ef44e-ab6d-4891-93b5-1d8b4519f020",
+    "name": "World of Warcraft: Forever",
+    "slug": "world-of-warcraft-forever"
+   },
+   "channels": [],
+   "connect_url": "",
+   "created_at": "2026-09-23T06:48:30.503677Z",
+   "ends_at": "2026-10-31T00:00:00Z",
+   "id": "01M36GBS0Q3QC5ADXN873A171H",
+   "name": "World of Warcraft: Forever",
+   "organization": {
+    "email_notification": false,
+    "id": "01KMEZECC7J84MM299GH89Y8W4",
+    "logo_url": "https://ext.kick.com/drops/organization/kickdrops.png",
+    "name": "KICK",
+    "restricted": false,
+    "url": "https://about.kick.com/"
+   },
+   "rewards": [
+    {
+     "category_id": 14374,
+     "id": "01M36G858KYQDCH6AV59PRZGT1",
+     "image_url": "drops/reward-image/01m36g858kyqdch6av59przgt1-01m36g85920hxktj3zvrm170k9.png",
+     "name": "MurlocJam Emote",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 1500
+    },
+    {
+     "category_id": 14374,
+     "id": "01M36G8VW20W81RBF6CNMNPBAW",
+     "image_url": "drops/reward-image/01m36g8vw20w81rbf6cnmnpbaw-01m36g8vwfadm7kh22z9rnvzj3.png",
+     "name": "World of Warcraft Forever Badge",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 3000
+    }
+   ],
+   "rule": {
+    "id": 1,
+    "name": "Watch to redeem"
+   },
+   "starts_at": "2026-09-23T07:15:00Z",
+   "status": "active",
+   "updated_at": "2026-09-23T07:09:46.816532Z",
+   "url": "https://docs.kick.com/drops/drops-faqs"
+  },
+  {
+   "category": {
+    "banner_image_url": "",
+    "id": 320,
+    "image_url": "https://files.kick.com/images/subcategories/320/banner/baf793ae-8585-454d-aca2-5114434763fa",
+    "name": "Crypto & Trading",
+    "slug": "crypto-and-trading"
+   },
+   "channels": [
+    {
+     "banner_picture_url": "https://files.kick.com/images/channel/1115567/banner_image/e9cabbdd-96a9-45b5-9ace-e7cec4cd0497",
+     "description": "Your dad's favorite streamer.",
+     "id": 1115567,
+     "slug": "wymzi",
+     "user": {
+      "id": 1155649,
+      "profile_picture": "https://files.kick.com/images/user/1155649/profile_image/conversion/2308f299-5c7a-46a3-9d28-44a82c208669-medium.webp",
+      "username": "Wymzi"
+     }
+    },
+    {
+     "banner_picture_url": "https://files.kick.com/images/channel/1115999/banner_image/default-banner-2.jpg",
+     "description": "High Risk, High Reward.",
+     "id": 1115999,
+     "slug": "tyceno",
+     "user": {
+      "id": 1156095,
+      "profile_picture": "https://files.kick.com/images/user/1156095/profile_image/conversion/28ee3332-d2ed-4ffc-aea5-dfd8154928d8-medium.webp",
+      "username": "Tyceno"
+     }
+    },
+    {
+     "banner_picture_url": "https://files.kick.com/images/channel/8305906/banner_image/0e6d741d-73a0-4778-8c3d-dd4bbfa98209",
+     "description":"Streamer profile text.",
+     "id": 8305906,
+     "slug": "locov2",
+     "user": {
+      "id": 9059307,
+      "profile_picture": "https://files.kick.com/images/user/9059307/profile_image/conversion/5e180c54-b3dd-495c-897f-af993f6773cf-medium.webp",
+      "username": "LOCOV2"
+     }
+    },
+    {
+     "banner_picture_url": "https://files.kick.com/images/channel/15806887/banner_image/dacb0316-ac0f-42ca-b498-4faf64f052ae",
+     "description": "One of One",
+     "id": 15806887,
+     "slug": "tjr",
+     "user": {
+      "id": 16581644,
+      "profile_picture": "https://files.kick.com/images/user/16581644/profile_image/conversion/39ea2447-214e-4a4a-98a4-681775c06cfb-medium.webp",
+      "username": "TJR"
+     }
+    },
+    {
+     "banner_picture_url": "",
+     "description": "",
+     "id": 22355439,
+     "slug": "joeymoose",
+     "user": {
+      "id": 23353256,
+      "profile_picture": "https://files.kick.com/images/user/23353256/profile_image/conversion/f73b56a2-87c2-4f33-923e-8ac9333ecb74-medium.webp",
+      "username": "JoeyMoose"
+     }
+    },
+    {
+     "banner_picture_url": "",
+     "description": "",
+     "id": 84483197,
+     "slug": "cryptocosta",
+     "user": {
+      "id": 85678328,
+      "profile_picture": "https://files.kick.com/images/user/85678328/profile_image/conversion/309f04de-b854-45c3-9384-a834c14672b2-medium.webp",
+      "username": "CryptoCosta"
+     }
+    },
+    {
+     "banner_picture_url": "",
+     "description": "",
+     "id": 127263654,
+     "slug": "chooserich",
+     "user": {
+      "id": 128526512,
+      "profile_picture": "https://files.kick.com/images/user/128526512/profile_image/conversion/fe56dd04-c9c3-456f-8bbc-fd29857826f7-medium.webp",
+      "username": "chooserich"
+     }
+    },
+    {
+     "banner_picture_url": "",
+     "description": "",
+     "id": 127611959,
+     "slug": "piovincenzo",
+     "user": {
+      "id": 128875307,
+      "profile_picture": "https://files.kick.com/images/user/128875307/profile_image/conversion/9f1dcd48-f9de-4526-a3fa-def4e95e4bec-medium.webp",
+      "username": "piovincenzo"
+     }
+    },
+    {
+     "banner_picture_url": "",
+     "description": "",
+     "id": 127732003,
+     "slug": "jussylive",
+     "user": {
+      "id": 128995487,
+      "profile_picture": "https://files.kick.com/images/user/128995487/profile_image/conversion/7ae7229d-179a-436f-942f-71cdbd5ae2a2-medium.webp",
+      "username": "jussylive"
+     }
+    }
+   ],
+   "connect_url": "",
+   "created_at": "2026-10-12T05:49:31.568592Z",
+   "ends_at": "2026-10-27T12:30:00Z",
+   "id": "01M4QAHE05CXQ1G5SQ2YGSGNM2",
+   "name": "MOON Trading",
+   "organization": {
+    "email_notification": false,
+    "id": "01KMEZECC7J84MM299GH89Y8W4",
+    "logo_url": "https://ext.kick.com/drops/organization/kickdrops.png",
+    "name": "KICK",
+    "restricted": false,
+    "url": "https://about.kick.com/"
+   },
+   "rewards": [
+    {
+     "category_id": 320,
+     "id": "01M4Q9XRH2AWAHZN8NE1BSAYPX",
+     "image_url": "drops/reward-image/01m4q9xrh2awahzn8ne1bsaypx-01m4q9xrhhne0c5jbqpfzwtn9f.png",
+     "name": "1000X MOON Emote",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 60
+    },
+    {
+     "category_id": 320,
+     "id": "01M4Q9Z94B6DBR0C9ZVKQ5F8QN",
+     "image_url": "drops/reward-image/01m4q9z94b6dbr0c9zvkq5f8qn-01m4q9z94v5qjjn9ghpsvee5rk.png",
+     "name": "God Candle Emote",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 120
+    },
+    {
+     "category_id": 320,
+     "id": "01M4QA0B66PTP54WGM5JY9MB3H",
+     "image_url": "drops/reward-image/01m4qa0b66ptp54wgm5jy9mb3h-01m4qa0b6m9dzy8nssfppvb1x1.png",
+     "name": "TJR To The Moon Emote",
+     "organization_id": "01KMEZECC7J84MM299GH89Y8W4",
+     "required_units": 300
+    }
+   ],
+   "rule": {
+    "id": 1,
+    "name": "Watch to redeem"
+   },
+   "starts_at": "2026-10-13T13:30:00Z",
+   "status": "active",
+   "updated_at": "2026-10-13T03:39:50.849509Z",
+   "url": "https://kick.com/category/crypto-and-trading"
+  }
+ ],
+ "message": "Success"
+}

@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark light">
+    <title>KickDropFarmer</title>
+    <meta name="theme-color" content="#08090a" media="(prefers-color-scheme: dark)">
+    <meta name="theme-color" content="#f1f4f1" media="(prefers-color-scheme: light)">
+    <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+    <link rel="stylesheet" href="/static/styles.css?v=__APP_VERSION__">
+    <script src="/static/vendor/socket.io.min.js?v=__APP_VERSION__" defer></script>
+    <script src="/static/auth.js?v=__APP_VERSION__" defer></script>
+    <script src="/static/login.js?v=__APP_VERSION__" defer></script>
+    <script src="/static/app.js?v=__APP_VERSION__" defer></script>
+</head>
+<body>
+    <a class="skip" href="#content">Skip to content</a>
+    <header class="top">
+        <div class="top-inner">
+            <div class="brand">
+                <svg width="28" height="28" viewBox="0 0 256 256" aria-hidden="true"><title>KickDropFarmer</title><rect width="256" height="256" rx="56" fill="#04140a"/><g transform="translate(128 128) scale(0.8) translate(-128 -128)"><path fill="#53fc18" d="M9,56H43V200H9Z M43,73.4L57,56H101L43,128Z M62,200L30.6,143.4L53.6,114.8L101,200Z"/><path fill="#53fc18" fill-rule="evenodd" d="M115,56H175A72,72 0 0 1 175,200H115Z M179,86L201.5,125A26,26 0 1 1 156.5,125Z"/></g></svg>
+                <h1>KickDropFarmer</h1>
+            </div>
+            <div class="run">
+                <button id="toggle" type="button" disabled>Start mining</button>
+                <button id="pause-btn" type="button" class="secondary" aria-expanded="false" aria-controls="pause-menu" hidden>Pause</button>
+            </div>
+            <div id="status" class="pills" role="status" aria-live="polite">
+                <span id="status-badge" class="pill">Connecting</span>
+            </div>
+            <span class="refresh">Campaigns checked <time id="refreshed">never</time></span>
+            <div id="pause-menu" class="pause-menu" role="group" aria-label="Pause mining for" hidden>
+                <button type="button" class="secondary" data-minutes="10">10 minutes</button>
+                <button type="button" class="secondary" data-minutes="60">1 hour</button>
+                <button type="button" class="secondary" data-minutes="240">4 hours</button>
+                <button type="button" class="secondary" data-until="midnight">Until midnight</button>
+            </div>
+        </div>
+        <nav class="pages" aria-label="Pages">
+            <a href="#main" data-page="main">Main</a>
+            <a href="#inventory" data-page="inventory">Inventory</a>
+            <a href="#history" data-page="history">History</a>
+            <a href="#settings" data-page="settings">Settings</a>
+            <a href="#help" data-page="help">Help</a>
+        </nav>
+    </header>
+    <p id="error" class="error" role="alert"></p>
+    <p id="no-password" class="banner" hidden>No dashboard password is set, so anyone who can reach this page can control the miner. <a href="#settings">Set a password in Settings</a>.</p>
+    <main id="content" class="page" tabindex="-1">
+        <p id="action-status" class="sr-only" role="status"></p>
+        <div id="page-main" class="page-body" data-title="Main">
+            <div id="main-grid" class="main-grid">
+            <section id="now" class="card" aria-label="Current activity" data-mode="loading">
+                <div id="now-body"><div class="skeleton tall" aria-hidden="true"></div></div>
+                <p id="health" class="health"></p>
+            </section>
+            <section id="login" class="card" aria-labelledby="login-title" hidden>
+                <h2 id="login-title">Sign-in window</h2>
+                <p id="kick-login-status" role="status" aria-live="polite"></p>
+                <p id="kick-login-password" hidden>Set a dashboard password first.<span id="kick-login-settings"> <a href="#settings">Open Settings</a>.</span></p>
+                <p id="kick-login-help" class="muted">Click inside the window to type. Click outside it to return to this page. Press Finish sign in once Kick shows your account.</p>
+                <div id="kick-vnc" class="vnc" role="group" aria-label="Remote Kick sign-in window"></div>
+                <div class="actions">
+                    <button id="kick-login-finish" type="button" hidden>Finish sign in</button>
+                    <button id="kick-login-retry" type="button" class="secondary" hidden>Retry</button>
+                    <button id="kick-login-release" type="button" class="secondary" hidden>Release keyboard</button>
+                </div>
+                <p id="kick-login-error" class="error" role="alert"></p>
+                <p id="kick-session-expiry" class="muted" role="status"></p>
+                <p id="kick-session-check" class="muted"></p>
+                <div id="kick-helper" class="auth-form">
+                    <h3 id="kick-helper-title">Or sign in with the desktop helper</h3>
+                    <p class="muted">Signs in to Kick with Chrome or Edge on your own PC, then sends the session here. It carries an expiry date, so the miner can warn you before it ends. Needs this repository and uv on that PC.</p>
+                    <div class="actions"><button id="kick-helper-start" type="button" class="secondary">Sign in with the desktop helper</button></div>
+                    <div id="kick-helper-result" role="status" aria-live="polite"></div>
+                </div>
+                <form id="kick-token-form" class="auth-form">
+                    <h3 id="kick-token-title">Or paste your Kick session token</h3>
+                    <label for="kick-token">Kick session token</label>
+                    <input id="kick-token" class="token-input" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" required>
+                    <p class="muted">In a browser signed in to kick.com, open developer tools, Application (Storage in Firefox), Cookies, https://kick.com, and copy the value of session_token.</p>
+                    <div class="actions"><button id="kick-token-submit" type="submit">Use token</button></div>
+                </form>
+            </section>
+            <section id="channels" class="card chan" aria-labelledby="channels-title">
+                <div class="chan-head">
+                    <h2 id="channels-title" tabindex="-1">Channels</h2>
+                    <span id="channel-mode" class="pill plain mode-chip"></span>
+                    <button id="channel-auto" type="button" class="secondary small" hidden>Back to auto</button>
+                </div>
+                <p class="muted chan-meta"><span id="channels-at"></span></p>
+                <p id="channels-note" class="skip-note" hidden></p>
+                <div class="chan-scroll">
+                    <ul id="channels-list" class="channel-list"></ul>
+                </div>
+                <p id="channels-empty" class="empty" hidden></p>
+            </section>
+            <div class="queue-col">
+                <section id="queue" class="card" aria-labelledby="queue-title">
+                    <h2 id="queue-title" class="section-title">Mining queue</h2>
+                    <ol id="queue-list" class="queue-list"></ol>
+                    <p id="queue-empty" class="muted" hidden>Nothing is queued. Switch on a campaign in Inventory.</p>
+                </section>
+                <section id="upnext" aria-labelledby="upnext-title" hidden>
+                    <h2 id="upnext-title" class="section-title">Starting soon</h2>
+                    <ul id="upnext-list" class="card upnext"></ul>
+                </section>
+            </div>
+            <section class="log-col" aria-labelledby="log-title">
+                <div class="section-head log-head">
+                    <h2 id="log-title">Log</h2>
+                    <div id="log-filters" class="segmented" role="group" aria-label="Filter log by level">
+                        <button type="button" class="chip secondary" data-level="all" aria-pressed="true">All</button>
+                        <button type="button" class="chip secondary" data-level="info" aria-pressed="false">Info</button>
+                        <button type="button" class="chip secondary" data-level="warn" aria-pressed="false">Warnings</button>
+                        <button type="button" class="chip secondary" data-level="error" aria-pressed="false">Errors</button>
+                    </div>
+                    <div class="log-tools">
+                        <button id="log-download" type="button" class="secondary small">Download log</button>
+                        <button id="log-clear" type="button" class="secondary small">Clear log</button>
+                    </div>
+                </div>
+                <p id="log-status" class="muted" role="status"></p>
+                <pre id="log" tabindex="0" role="log" aria-live="off" aria-label="Log" translate="no"></pre>
+            </section>
+            </div>
+        </div>
+        <div id="page-inventory" class="page-body" data-title="Inventory" hidden>
+            <section id="campaigns" aria-labelledby="campaigns-title">
+                <div class="section-head">
+                    <h2 id="campaigns-title">Inventory</h2>
+                    <div class="reload">
+                        <button id="reload" type="button" class="secondary">Reload campaigns</button>
+                        <p id="reload-status" class="muted" role="status"></p>
+                    </div>
+                </div>
+                <div class="toolbar">
+                    <div class="field">
+                        <label for="campaign-search">Search games or campaigns</label>
+                        <input id="campaign-search" type="search" autocomplete="off" spellcheck="false" maxlength="100">
+                    </div>
+                    <div id="filters" class="chips" role="group" aria-label="Filter campaigns">
+                        <button type="button" class="chip secondary" data-status="active" aria-pressed="false">Active <span class="count">0</span></button>
+                        <button type="button" class="chip secondary" data-status="upcoming" aria-pressed="false">Upcoming <span class="count">0</span></button>
+                        <button type="button" class="chip secondary" data-status="expired" aria-pressed="false">Expired <span class="count">0</span></button>
+                        <button type="button" class="chip secondary" data-status="finished" aria-pressed="false">Finished <span class="count">0</span></button>
+                        <button type="button" class="chip secondary" data-flag="starred" aria-pressed="false">Starred <span class="count">0</span></button>
+                        <button type="button" class="chip secondary" data-flag="link" aria-pressed="false">Needs link <span class="count">0</span></button>
+                        <button type="button" class="chip secondary" data-flag="finish" aria-pressed="false">Can finish <span class="count">0</span></button>
+                        <button id="clear-filters" type="button" class="chip secondary">Clear filters</button>
+                    </div>
+                </div>
+                <details id="sponsors" class="card sponsors" hidden>
+                    <summary>Sponsor accounts <span id="sponsors-count" class="muted"></span></summary>
+                    <p class="muted">Sponsors with a current or upcoming campaign that needs a linked game account. Sponsors with a claim waiting come first.</p>
+                    <ul id="sponsors-body" class="sponsor-list"></ul>
+                </details>
+                <div id="campaigns-body" class="grid">
+                    <div class="skeleton" aria-hidden="true"></div><div class="skeleton" aria-hidden="true"></div><div class="skeleton" aria-hidden="true"></div>
+                </div>
+            </section>
+        </div>
+        <div id="page-history" class="page-body" data-title="History" hidden>
+            <section aria-labelledby="history-title">
+                <div class="section-head">
+                    <h2 id="history-title">History</h2>
+                    <p id="history-total" class="muted" role="status">Total drops: 0</p>
+                </div>
+                <p class="muted">Kick drops claimed more than 180 days ago expire.</p>
+                <div class="toolbar">
+                    <div class="field">
+                        <label for="history-game">Filter by game</label>
+                        <input id="history-game" type="search" autocomplete="off" spellcheck="false" maxlength="100">
+                    </div>
+                    <div class="field">
+                        <label for="history-since">Claimed on or after</label>
+                        <input id="history-since" type="date">
+                    </div>
+                    <button id="history-export" type="button" class="secondary">Export CSV</button>
+                </div>
+                <details id="history-stats" class="stats-box">
+                    <summary>Stats</summary>
+                    <div id="history-stats-body"></div>
+                </details>
+                <p id="history-status" class="muted" role="status"></p>
+                <div class="table-wrap" role="region" aria-label="Claimed drops table" tabindex="0">
+                    <table id="history-table" class="history">
+                        <caption class="sr-only">Claimed drops, newest first</caption>
+                        <thead>
+                            <tr><th scope="col">Date &amp; time</th><th scope="col">Drop</th><th scope="col">Game</th><th scope="col">Campaign</th><th scope="col" class="num">Minutes</th></tr>
+                        </thead>
+                        <tbody id="history-body"></tbody>
+                    </table>
+                </div>
+            </section>
+        </div>
+        <div id="page-settings" class="page-body" data-title="Settings" hidden>
+            <h2 class="section-title">Settings</h2>
+        <div id="settings-groups">
+            <div id="priority" class="card settings-group">
+                <h3 id="priority-title">Mining priority</h3>
+                <p class="muted">Campaigns that can still finish come first. Then the miner works through the games from the top; within a game it still follows stars, then the campaign that ends soonest.</p>
+                <ol id="priority-list" class="priority" aria-labelledby="priority-title"></ol>
+                <p id="priority-empty" class="muted" hidden>No games listed: every campaign is mined by end time.</p>
+                <div class="add-game">
+                    <label for="priority-add">Add a game</label>
+                    <select id="priority-add"></select>
+                    <button id="priority-add-btn" type="button" class="secondary">Add</button>
+                </div>
+                <fieldset class="radios">
+                    <legend>Games not on the list</legend>
+                    <label><input type="radio" name="unlisted" value="mine"> Mine them after the list</label>
+                    <label><input type="radio" name="unlisted" value="skip"> Do not mine them</label>
+                </fieldset>
+                <p id="priority-status" class="muted" role="status"></p>
+            </div>
+            <div id="cases" class="card settings-group">
+                <h3 id="cases-title">Reward cases</h3>
+                <p class="muted">After each campaign refresh the miner opens the daily reward and any other case Kick marks as claimable. Opening a case cannot be undone. Opened cases appear on History.</p>
+                <label class="switch"><input id="cases-open" type="checkbox" role="switch"><span>Open cases automatically</span></label>
+                <p id="cases-status" class="muted" role="status"></p>
+            </div>
+            <div id="idle" class="card settings-group">
+                <h3 id="idle-title">Idle watch</h3>
+                <p class="muted">When there is nothing to mine, the miner watches the first live channel on this list, or a followed channel when the list is empty. When a daily reward still needs watch time and nothing on the list or your follows is live, a live channel from a campaign's category is watched until the daily minutes are met. A campaign that can be mined always takes over. Blocked channels are skipped.</p>
+                <label class="switch"><input id="idle-on" type="checkbox" role="switch"><span>Watch a channel when there is nothing to mine</span></label>
+                <ul id="idle-list" class="priority" aria-labelledby="idle-title"></ul>
+                <p id="idle-empty" class="muted">No channels listed: followed channels are used.</p>
+                <form id="idle-form" class="add-game">
+                    <label for="idle-add">Channel name or link</label>
+                    <input id="idle-add" type="text" name="channel" autocomplete="off" spellcheck="false" autocapitalize="off">
+                    <button id="idle-add-btn" type="submit" class="secondary">Add</button>
+                </form>
+                <p id="idle-status" class="muted" role="status"></p>
+            </div>
+            <div id="discord" class="card settings-group">
+                <h3 id="discord-title">Discord notifications</h3>
+                <p class="muted">Post short messages to one Discord channel through a webhook (Discord: channel settings, Integrations, Webhooks, Copy Webhook URL). Anyone with the URL can post to that channel, so it is stored only on the server and never shown again.</p>
+                <p id="discord-hint" class="muted"></p>
+                <form id="discord-form" class="auth-form">
+                    <label for="discord-url">Webhook URL</label>
+                    <input id="discord-url" class="token-input" name="discord-webhook" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="300" placeholder="https://discord.com/api/webhooks/...">
+                    <div class="actions">
+                        <button id="discord-save" type="submit">Save webhook</button>
+                        <button id="discord-test" type="button" class="secondary">Send test message</button>
+                        <button id="discord-remove" type="button" class="secondary">Remove webhook</button>
+                    </div>
+                </form>
+                <fieldset class="events">
+                    <legend>Send a message when</legend>
+                    <label class="switch"><input type="checkbox" role="switch" data-event="claimed"><span>A reward is claimed</span></label>
+                    <label class="switch"><input type="checkbox" role="switch" data-event="needs_link"><span>A claim needs an account link</span></label>
+                    <label class="switch"><input type="checkbox" role="switch" data-event="signed_out"><span>The Kick session needs a new sign-in</span></label>
+                    <label class="switch"><input type="checkbox" role="switch" data-event="wont_finish"><span>A campaign will not finish in time</span></label>
+                    <label class="switch"><input type="checkbox" role="switch" data-event="new_campaign"><span>A new campaign appears</span></label>
+                    <label class="switch"><input type="checkbox" role="switch" data-event="watching"><span>Now watching (each new channel)</span></label>
+                </fieldset>
+                <p id="discord-alert" class="error" role="status"></p>
+                <p id="discord-status" class="muted" role="status"></p>
+            </div>
+            <div id="blocked" class="card settings-group">
+                <h3 id="blocked-title">Blocked channels</h3>
+                <p class="muted">The miner never watches these channels. If every live channel of a campaign is blocked, that campaign is skipped.</p>
+                <ul id="blocked-list" class="priority" aria-labelledby="blocked-title"></ul>
+                <p id="blocked-empty" class="muted">No channels blocked.</p>
+                <form id="blocked-form" class="add-game">
+                    <label for="blocked-add">Channel name or link</label>
+                    <input id="blocked-add" type="text" name="channel" autocomplete="off" spellcheck="false" autocapitalize="off">
+                    <button id="blocked-add-btn" type="submit" class="secondary">Block</button>
+                </form>
+                <p id="blocked-status" class="muted" role="status"></p>
+                <p id="followed-info" class="muted"></p>
+            </div>
+            <div id="ignored" class="card settings-group">
+                <h3 id="ignored-title">Ignored rewards</h3>
+                <p class="muted">The miner neither watches for nor claims these rewards. Use the Ignore button on an Inventory reward to add one.</p>
+                <ul id="ignored-list" class="priority" aria-labelledby="ignored-title"></ul>
+                <p id="ignored-empty" class="muted">No rewards ignored.</p>
+                <p id="ignored-status" class="muted" role="status"></p>
+            </div>
+            <div class="card settings-group">
+                <h3 data-auth-text="title">Dashboard password</h3>
+                <p class="muted" data-auth-text="help"></p>
+                <p id="web-auth-state"></p>
+                <form id="web-auth-settings" class="auth-form">
+                    <div id="web-auth-current-row" hidden>
+                        <label for="web-auth-current" data-auth-text="current_password">Current password</label>
+                        <input id="web-auth-current" name="current_password" type="password" autocomplete="current-password" maxlength="1024">
+                    </div>
+                    <label for="web-auth-new" data-auth-text="new_password">New password (at least 8 characters)</label>
+                    <input id="web-auth-new" name="new_password" type="password" autocomplete="new-password" minlength="8" maxlength="1024" required>
+                    <label for="web-auth-confirm" data-auth-text="confirm_password">Confirm new password</label>
+                    <input id="web-auth-confirm" name="confirm_password" type="password" autocomplete="new-password" minlength="8" maxlength="1024" required>
+                    <div class="actions">
+                        <button id="web-auth-save" type="submit" disabled>Enable password protection</button>
+                        <button id="web-auth-disable" type="button" class="secondary" hidden disabled data-auth-text="disable">Disable protection and clear password</button>
+                    </div>
+                    <p id="web-auth-result" class="error" role="status" aria-live="polite"></p>
+                </form>
+                <button id="web-auth-logout" type="button" class="secondary" hidden disabled data-auth-text="logout">Log out</button>
+                <p id="web-auth-logout-result" class="error" role="status"></p>
+            </div>
+            <div class="card settings-group">
+                <h3>Kick account</h3>
+                <p class="muted">Signing out removes the stored Kick session. Mining stops until you sign in again.</p>
+                <div class="actions"><button id="kick-logout" type="button" class="secondary" disabled>Sign out of Kick</button></div>
+                <p id="kick-logout-result" class="error" role="status"></p>
+                <p class="muted">The daily session check opens kick.com in the miner's own headless browser to renew the session. Off, the miner still renews the session when Kick answers 401.</p>
+                <label class="switch"><input id="session-check-on" type="checkbox" role="switch"><span>Check the session once a day</span></label>
+                <p id="session-check-status" class="muted" role="status"></p>
+            </div>
+            <div class="card settings-group">
+                <h3>Diagnostics</h3>
+                <p class="muted">A JSON file with the version, a few settings, the miner state and the last 200 log lines, for a bug report. Session tokens, cookies, authorization values and webhook URLs are removed.</p>
+                <div class="actions"><a id="diagnostics-link" class="button secondary" href="/api/diagnostics" download>Download diagnostics</a></div>
+            </div>
+            <div id="settings-kick-slot"></div>
+        </div>
+        </div>
+        <div id="page-help" class="page-body help" data-title="Help" hidden>
+            <h2 class="section-title">Help</h2>
+            <section class="card" aria-labelledby="help-what">
+                <h3 id="help-what">What the miner does</h3>
+                <p>KickDropFarmer watches Kick streams for active drop campaigns and claims each reward once it is finished. It picks a campaign that has a live channel, watches that channel in the background and shows the next reward, its progress and when it should be done on the Main page. Campaigns are on Inventory, every claimed drop is on History, and sign-in and password are in Settings.</p>
+            </section>
+            <section class="card" aria-labelledby="help-signin">
+                <h3 id="help-signin">Signing in</h3>
+                <p>The miner needs a Kick session. Set a dashboard password in Settings first; sign-in is refused until one exists. Then use one of three ways:</p>
+                <ul>
+                    <li>Paste the session token: in a browser signed in to kick.com, open developer tools, then Application (Storage in Firefox), Cookies, https://kick.com, and copy the value of <code>session_token</code> into the token field.</li>
+                    <li>Use the remote sign-in window: log in to Kick inside the embedded window and press Finish sign in.</li>
+                    <li>Use the desktop helper: press Sign in with the desktop helper, then run the command shown on your own PC (it needs this repository, uv and Chrome, Chromium or Edge). Enter the one-time code, which works for 20 minutes, and sign in to Kick in the window that opens. The helper sends the session with its expiry date. It checks first that the dashboard answers; if the code was wrong or expired, press the button again and enter the new code, and the helper sends the same sign-in again. If Kick did not answer, press Enter and the helper tries again with the same code.</li>
+                </ul>
+                <p>The miner renews the session by itself when Kick answers 401 and checks it once a day while it mines (not while stopped, paused or signed out; the log line starts with Session check). This also works for a pasted token: the check loads the stored session (without its Cloudflare cookies) into the miner's own browser profile and opens kick.com. The profile keeps its own cookies; only its session token is replaced, because the stored session always wins. When the cookies read back are the same as right before kick.com opened, unchanged, the log line says so, because then the page may not have loaded. Switch the daily check off on the Kick account card in Settings; a 401 still renews the session. A session with a known expiry shows the date in the Kick session panel, and the Kick sign-in needed Discord event warns 3 days before it. Kick does not document how long a session lasts.</p>
+            </section>
+            <section class="card" aria-labelledby="help-link">
+                <h3 id="help-link">Link your account</h3>
+                <p>Some sponsors need your Kick account linked on their site before Kick lets a claim through. When a claim fails for that reason, the campaign shows a Link your account button with the sponsor's page. Link the account there. The miner tries the claim again after each refresh, so nothing else is needed. The Needs link filter on Inventory lists these campaigns.</p>
+            </section>
+            <section class="card" aria-labelledby="help-states">
+                <h3 id="help-states">What the dashboard shows</h3>
+                <dl class="defs">
+                    <dt>Watching</dt>
+                    <dd>The miner is watching one live channel for a reward. The status pill in the header says so; the Main page shows the reward, progress and the times it should be done around.</dd>
+                    <dt>Idle</dt>
+                    <dd>No campaign is being watched. The reason is shown: no live channel for any switched-on campaign, or Kick did not answer and the miner retries. A campaign that was passed over says why: no live channel, its live channels are on cooldown, the channel lookup failed, or a channel you follow (or your channel pick) is live in another campaign. With Idle watch on, the pill reads Idle watching and the channel name while the miner keeps a viewer connection on a live channel.</dd>
+                    <dt>No progress for N min</dt>
+                    <dd>Progress stopped moving. After 10 minutes without progress the miner switches from the viewer connection to a browser window. If that also stalls, it gives up on the channel.</dd>
+                    <dt>Cooldown</dt>
+                    <dd>A channel that stalled is skipped for 10 minutes. The Channels panel marks it On cooldown, and the idle card on Main lists the skipped channels.</dd>
+                    <dt>Starred</dt>
+                    <dd>Within a game, starred campaigns are tried before the others. Within a campaign, channels you follow on Kick are tried first, and the channel being watched stays ahead of others of the same kind while it is live (a channel you do not follow only while it is among the 24 most watched), so a change in viewer counts does not move the watch. A live followed channel (or your channel pick) in another campaign that can finish, or if none can, another that cannot, wins over a channel you neither follow nor picked, unless that campaign has a star.</dd>
+                    <dt>Switched off</dt>
+                    <dd>A campaign with its switch off is never mined.</dd>
+                    <dt>Signed out</dt>
+                    <dd>Kick ended the session or none was entered. Mining resumes after you sign in again.</dd>
+                </dl>
+            </section>
+            <section class="card" aria-labelledby="help-idle">
+                <h3 id="help-idle">Idle watch</h3>
+                <p>When there is nothing to mine, the miner can keep one viewer connection on a live channel, so watch time still counts for Kick's daily reward and may count for the watch streak. It uses the Idle watch list in Settings (every listed channel is tried, in order), or your followed channels when the list is empty (at most 10 per refresh, each refresh going on where the last one stopped). When a daily reward still needs watch time and nothing on the list or your follows is live, a live channel from a campaign's category is watched until the daily minutes are met. The miner reads the minutes still needed from Kick's daily reward with Open cases automatically on, searches one category per refresh and stays on that channel while it is live; the health line on Main shows Daily reward: N min left. If Kick refuses a lookup (403 or 429), the running idle watch stays on its channel. A viewer connection that ends starts again at the next pass once per stream, later ones at the next refresh. A new session restarts it at once; a session the daily check renewed restarts it at the next pass. A campaign that becomes watchable replaces it at the next refresh, within 5 minutes. Switch it off in Settings.</p>
+            </section>
+            <section class="card" aria-labelledby="help-cases">
+                <h3 id="help-cases">Reward cases</h3>
+                <p>After each campaign refresh the miner opens every case Kick marks as claimable, such as the daily reward and the Sunset Reward Case. Each opened case is logged, added to History and sent as a claimed reward message to Discord. Opening a case cannot be undone, so each request is sent once, and a case Kick has answered is not sent again while the miner runs, even if Kick still lists it (the daily reward of the next day is a new case). A case Kick refuses with a client error counts as answered; a network or server error, or a try-later answer (408, 419, 425), is tried again at the next refresh. A case counts as opened only when Kick's answer names a reward or a reveal; History and Discord show the rarity, card picture and any watch-time bonus the answer holds (Kick does not send the reward's name; it is printed on the card); when it holds none of them, History says see kick.com. Switch Open cases automatically off in Settings to stop it. A failure shows once in the log as Could not open cases.</p>
+            </section>
+            <section class="card" aria-labelledby="help-priority">
+                <h3 id="help-priority">Choosing what is mined first</h3>
+                <p>Mining priority in Settings is an ordered list of games. The miner works in this order: campaigns whose next reward can still finish before the campaign ends (with a 5 minute grace) first, then the first listed game that has a live channel, then starred campaigns, then the one that ends soonest. The Mining queue on Main shows this order, and the Can finish filter on Inventory lists the campaigns that can finish. Games not on the list are mined after it, or never if you choose Do not mine them (an empty list never blocks anything). Each change is saved at once and applies at the next check, within two minutes. Listed games show their rank on the Inventory cards. The Channel field on an Inventory card names a channel (or a kick.com link) to try first for that campaign. It is used only when the channel is on the campaign's own channel list (a campaign without a list accepts any channel in its category) and is not blocked; the card says when it is not used. If the channel is offline, the usual order applies. The Channels panel on Main lists the live channels of the current campaign; Watch on a row sets the same pick, the chip says Auto, Your pick or Pick not used, and Back to auto clears it. The list is as of the last pick, about every 5 minutes.</p>
+            </section>
+            <section class="card" aria-labelledby="help-block">
+                <h3 id="help-block">Blocking channels</h3>
+                <p>Block channel on the Main card, or the list in Settings, keeps the miner away from a channel for good. Blocking the channel being watched makes the miner pick another one at once. A campaign whose live channels are all blocked is skipped, and the reason shows on its card.</p>
+            </section>
+            <section class="card" aria-labelledby="help-ignore">
+                <h3 id="help-ignore">Ignoring rewards</h3>
+                <p>Ignore on an Inventory reward makes the miner skip it: it is not watched for and not claimed. Names match without regard to case. A campaign with nothing left but ignored rewards is skipped. Unignore, or remove the name in Settings, to undo it.</p>
+            </section>
+            <section class="card" aria-labelledby="help-delivery">
+                <h3 id="help-delivery">Delivery after a claim</h3>
+                <p>Kick says an item can take up to 10 minutes to arrive after a claim, so History marks fresh claims. Drops claimed more than 180 days ago expire.</p>
+            </section>
+            <section class="card" aria-labelledby="help-pause">
+                <h3 id="help-pause">Pausing</h3>
+                <p>The Pause button in the header stops mining for 10 minutes, 1 hour, 4 hours or until midnight; the longest pause is 7 days. While paused the miner watches nothing and starts no claims (a claim already in progress finishes), and it resumes by itself at the set time. Resume now ends the pause early. The pause is saved, so it survives a restart. Stop mining and Start mining cancel it.</p>
+            </section>
+            <section class="card" aria-labelledby="help-discord">
+                <h3 id="help-discord">Discord notifications</h3>
+                <p>Settings has a Discord notifications card. Paste a channel webhook URL, press Save webhook, then Send test message. Each switch picks one kind of message: a claimed reward, a claim waiting for an account link, a Kick session that needs a new sign-in, a campaign that will not finish in time, a new campaign, or Now watching (the miner starts on a new channel; off until you switch it on). Each event is sent once; after a restart a waiting link or a campaign that will not finish may be sent again. Campaign names are escaped and cannot ping anyone. If Discord answers 401, 403 or 404 the card says the webhook was rejected and sending stops until you save a new URL or a test succeeds. The URL is kept in the server's settings file and is not shown again, not even to you.</p>
+            </section>
+            <section class="card" aria-labelledby="help-reload">
+                <h3 id="help-reload">Reloading campaigns</h3>
+                <p>The miner refreshes the campaign list every 5 minutes. Reload campaigns on the Inventory page refreshes it now. It is refused for 30 seconds after a refresh began, and has no effect while mining is stopped or paused.</p>
+            </section>
+            <section class="card" aria-labelledby="help-ends">
+                <h3 id="help-ends">Campaigns that will not finish</h3>
+                <p>Rewards in one campaign fill together from the same watch time. When the longest remaining reward needs more time than is left before the campaign ends (a 5 minute grace applies), the card shows a warning such as Needs 6 h more, ends in 4 h: will not finish, and the Main hero says Will not finish with the time needed and the end time. Rewards on the ignore list are left out.</p>
+            </section>
+            <section class="card" aria-labelledby="help-main">
+                <h3 id="help-main">Channels, health line and queue marks</h3>
+                <p>The Channels panel on Main lists the live channels of the current campaign. A row can carry the marks Watching, Live, Offline, Not checked, Followed, Blocked and On cooldown. Not checked means the miner did not look the channel up: a pick stops at the first live channel. Offline also covers a channel that streams another game than the campaign's. Watch on a row makes the miner use that channel for the campaign; an offline row has no Watch button, and a Not checked row shows Try. The chip reads Auto when the miner chooses, Your pick when your channel is used, and Pick not used when your pick is not on the list, is blocked, is offline or is on cooldown; Back to auto then clears it. The health line under the hero shows the last claim and the warnings and errors from the last 60 minutes of log lines; each count opens the log at that level. Hide thumbnail on the hero hides the stream picture in this browser. In the Mining queue, Watching marks the campaign being mined and Will not finish marks a campaign whose next reward cannot finish before it ends.</p>
+            </section>
+            <section class="card" aria-labelledby="help-sponsors">
+                <h3 id="help-sponsors">Sponsor accounts and starting soon</h3>
+                <p>The Sponsor accounts panel on Inventory lists each sponsor with a current or upcoming campaign and a button to the sponsor's link page. A sponsor marked Claim waiting has a reward that could not be claimed until the account is linked. Starting soon on the Main page lists campaigns that start within 7 days.</p>
+            </section>
+            <section class="card" aria-labelledby="help-log">
+                <h3 id="help-log">Log tools and diagnostics</h3>
+                <p>The level buttons above the log filter what you see; the choice is remembered in this browser. Download log saves every line the dashboard holds as a text file. Both the log and the download hide every run of 24 or more characters that contains a digit; only a Kick id (26 characters) stays readable in the log. Clear log empties the log for every viewer and cannot be undone. Settings has a Download diagnostics file for bug reports; secrets are removed from it.</p>
+            </section>
+            <section class="card" aria-labelledby="help-update">
+                <h3 id="help-update">Updating on the server</h3>
+                <p>Run these in the folder with <code>docker-compose.yml</code> on the server, then press Ctrl+F5 in the browser to load the new page:</p>
+                <pre class="code" translate="no">docker compose pull
+docker compose up -d</pre>
+                <p>If you build the image yourself: <code>git pull</code>, then <code>docker compose up -d --build</code>.</p>
+            </section>
+            <section class="card" aria-labelledby="help-data">
+                <h3 id="help-data">Where data lives</h3>
+                <p>Settings, the claim history and the Kick session are stored in the <code>data/</code> volume, so they survive updates and restarts. Drops claimed outside the miner (on kick.com, or before the miner was installed) appear in History with the date the miner first saw them. The session token is never shown in the dashboard.</p>
+            </section>
+        </div>
+    </main>
+    <footer class="foot"><p id="version" class="muted"></p></footer>
+</body>
+</html>
