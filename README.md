@@ -4,6 +4,8 @@ KickDropFarmer is a self-hosted Docker service that earns Kick.com drops. It sig
 
 It uses Kick's unofficial web endpoints and viewer protocol, which can change without notice. Automated watching may break Kick's Terms of Service and could lead to action against your account. Use it at your own risk.
 
+![Main page of the dashboard in the dark theme: the next reward, finish times, the channel list and the mining queue](docs/screenshots/main.png)
+
 ## Contents
 
 - [How it works](#how-it-works)
@@ -145,9 +147,13 @@ Block channel blocks the channel being watched, and Hide thumbnail hides the pic
 
 All campaigns as compact cards, with search, status filters (Active, Upcoming, Expired, Finished, Starred, Needs link, Can finish), a star per campaign and an Ignore button per reward. A Channel field on each card takes a channel name or kick.com link that the miner tries first for that campaign. Reload campaigns refreshes the list now. The Sponsor accounts panel links to each sponsor's account page.
 
+![Inventory page with campaign cards, status filters and Ignore buttons per reward](docs/screenshots/inventory.png)
+
 ### History
 
 Every claimed drop, newest first, with game and date filters, totals per game and a CSV export. Drops claimed outside the miner appear once as "Claimed on Kick", dated with the day the miner first saw them.
+
+![History page with claimed drops, filters and totals per game](docs/screenshots/history.png)
 
 ### Settings
 
@@ -163,9 +169,13 @@ Every claimed drop, newest first, with game and date filters, totals per game an
 | Dashboard password | The password for the dashboard. |
 | Download diagnostics | A JSON file for bug reports, with secrets removed. |
 
+![Settings page with the mining priority and reward cases cards](docs/screenshots/settings.png)
+
 ### Help
 
 The Help page explains the states, pause, the priority list, blocking and ignoring, the Discord events and how to update.
+
+![Main page in the light theme](docs/screenshots/main-light.png) ![Main page on a phone](docs/screenshots/main-phone.png)
 
 ## Features
 
