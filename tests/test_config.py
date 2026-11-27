@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from src.config import Settings, write_json
+from src.config import Settings, put_link_state, write_json
 
 
 def test_defaults_when_missing(tmp_path):
@@ -401,6 +401,64 @@ def test_idle_channels_cleaned_deduplicated_and_capped(tmp_path, caplog):
         assert Settings.load(path).idle_channels == ["chan_a", "ok_2"]
     assert "Ignoring invalid idle_channels entries in settings.json" in caplog.text
     path.write_text(json.dumps({"idle_channels": [f"c{i}" for i in range(30)]}))
-    assert Settings.load(path).idle_channels == [f"c{i}" for i in range(20)]
+    assert Settings.load(path).idle_channels == [f"c{i}" for i in range(30)]
+    path.write_text(json.dumps({"idle_channels": [f"c{i}" for i in range(60)]}))
+    assert Settings.load(path).idle_channels == [f"c{i}" for i in range(50)]
     path.write_text('{"idle_channels": "abc"}')
     assert Settings.load(path).idle_channels == []
+
+
+def test_link_settings_default_and_round_trip(tmp_path):
+    path = tmp_path / "settings.json"
+    assert (Settings().link_state, Settings().mine_unlinked) == ({}, False)
+    Settings(link_state={"O1": "linked", "campaign:x": "owner_unlinked"}, mine_unlinked=True).save(
+        path
+    )
+    loaded = Settings.load(path)
+    assert loaded.link_state == {"O1": "linked", "campaign:x": "owner_unlinked"}
+    assert loaded.mine_unlinked is True
+
+
+def test_link_settings_validation(caplog):
+    junk = {
+        "": "linked",
+        "O1": "maybe",
+        "O2": 5,
+        7: "linked",
+        "O3": "unlinked",
+        "x" * 101: "linked",
+    }
+    with caplog.at_level(logging.WARNING, logger="src.config"):
+        settings = Settings(link_state=junk, mine_unlinked="yes")
+    assert settings.link_state == {"O3": "unlinked"}
+    assert settings.mine_unlinked is False
+    messages = sorted(r.getMessage() for r in caplog.records)
+    assert messages == [
+        "Ignoring invalid link_state entries in settings.json",
+        "Ignoring invalid mine_unlinked in settings.json",
+    ]
+    for value in (None, [], "linked"):
+        assert Settings(link_state=value).link_state == {}
+
+
+def test_link_state_evicts_the_oldest_past_200(caplog):
+    states = {f"k{i}": "linked" for i in range(200)}
+    with caplog.at_level(logging.WARNING, logger="src.config"):
+        put_link_state(states, "k0", "unlinked")  # an existing key is no new entry
+        assert len(states) == 200 and not caplog.records
+        put_link_state(states, "new", "linked")
+    assert len(states) == 200 and "k0" not in states and states["new"] == "linked"
+    assert [r.getMessage() for r in caplog.records] == [
+        "link_state is full, dropping the oldest entry"
+    ]
+    over = {f"k{i}": "linked" for i in range(201)}
+    assert list(Settings(link_state=over).link_state) == [f"k{i}" for i in range(1, 201)]
+
+
+def test_invalid_mining_order_falls_back(caplog):
+    assert Settings().mining_order == "priority"
+    assert Settings(mining_order="ending_soonest").mining_order == "ending_soonest"
+    for bad in ("soon", 3, None):
+        with caplog.at_level(logging.WARNING, logger="src.config"):
+            assert Settings(mining_order=bad).mining_order == "priority"
+    assert "Ignoring invalid mining_order in settings.json" in caplog.text

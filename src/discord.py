@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from curl_cffi.requests import AsyncSession
 from curl_cffi.requests.exceptions import RequestException
 
-from src.kick.models import _http_url
+from src.kick.models import _https_url
 
 
 log = logging.getLogger(__name__)
@@ -21,6 +21,8 @@ EVENTS = {  # name -> default switch
     "needs_link": True,
     "signed_out": True,
     "wont_finish": False,
+    "at_risk": True,
+    "kick_trouble": True,
     "new_campaign": False,
     "watching": False,
 }
@@ -30,6 +32,8 @@ TITLES = {
     "needs_link": ("Account link needed", 0xF5A524),
     "signed_out": ("Signed out", 0xE5484D),
     "wont_finish": ("Will not finish", 0xF76B15),
+    "at_risk": ("Campaign at risk", 0xF5A524),
+    "kick_trouble": ("Kick trouble", 0xE5484D),
     "new_campaign": ("New campaign", 0x3E9BF9),
     "watching": ("Now watching", 0x53FC18),
     "test": ("Test message", 0x53FC18),
@@ -41,9 +45,15 @@ FIELDS_ONLY = {"claimed"}
 # Discord embed limits (docs.discord.com/developers/resources/message)
 MAX_DESCRIPTION, MAX_FIELDS, MAX_NAME, MAX_VALUE, MAX_EMBED = 4096, 25, 256, 1024, 6000
 MAX_CONTENT = 2000  # Discord's message limit
-QUEUE_SIZE = 20
+QUEUE_SIZE = 100  # cap for every event but claimed; room for one refresh of claims plus the rest
+MAX_BATCH = 10  # embeds per POST (Discord's limit, docs.discord.com/developers/resources/message)
+MENTION_EVENTS = {"signed_out", "needs_link", "at_risk"}  # the events that need the owner
+MENTION = re.compile(r"&?[0-9]{17,20}")  # a user id, or & and a role id
+# as Discord copies it: <@id>, <@!id>, <@&id>
+COPIED_MENTION = re.compile(r"<@(!|&)?([0-9]{17,20})>")
 TIMEOUT = 10
 MAX_RETRY_AFTER = 30  # seconds; a longer 429 wait drops the message instead of stalling the queue
+RETRY_DELAY = 60  # seconds before a lost batch is posted again; our choice
 REJECTED = (401, 403, 404)  # the webhook is gone or the token is wrong: stop sending
 _MARKDOWN = re.compile(r"([\\*_~|`>#\[\]()<])")
 
@@ -53,9 +63,11 @@ def valid_url(value) -> str | None:
     return url if WEBHOOK.fullmatch(url) else None
 
 
-def _https(value: str) -> str:
-    url = _http_url(value)
-    return url if url.startswith("https://") else ""
+def valid_mention(value) -> str | None:
+    mention = value.strip() if isinstance(value, str) else ""
+    if copied := COPIED_MENTION.fullmatch(mention):
+        mention = ("&" if copied[1] == "&" else "") + copied[2]
+    return mention if MENTION.fullmatch(mention) else None
 
 
 def build_embed(
@@ -87,17 +99,47 @@ def build_embed(
     describe = event not in FIELDS_ONLY or not kept
     if describe and (description := text[: min(MAX_DESCRIPTION, MAX_EMBED - used)]):  # trimmed last
         embed["description"] = description
-    if link := _https(url):
+    if link := _https_url(url):
         embed["url"] = link
-    if link := _https(thumbnail):
+    if link := _https_url(thumbnail):
         embed["thumbnail"] = {"url": link}
-    if link := _https(image):
+    if link := _https_url(image):
         embed["image"] = {"url": link}
     return embed
 
 
-def payload(event: str, text: str, **parts) -> dict:
-    return {"embeds": [build_embed(event, text, **parts)], "allowed_mentions": {"parse": []}}
+def payload(event: str, text: str, mention: str = "", **parts) -> dict:
+    body: dict = {"embeds": [build_embed(event, text, **parts)], "allowed_mentions": {"parse": []}}
+    if mention and event in MENTION_EVENTS:
+        body["content"] = f"<@{mention}>"  # a role id already starts with &
+        body["allowed_mentions"] = (
+            {"roles": [mention[1:]]} if mention.startswith("&") else {"users": [mention]}
+        )
+    return body
+
+
+def embed_size(embed: dict) -> int:
+    """The characters Discord counts against the 6000 limit of one message's embeds."""
+    parts = [embed.get("title", ""), embed.get("description", ""), embed["footer"]["text"]]
+    parts += [x for f in embed.get("fields", []) for x in (f["name"], f["value"])]
+    return sum(len(p) for p in parts)
+
+
+# payload, plain text, event, how many times it was posted again
+Message = tuple[dict, str, str, int]
+
+
+def merge(batch: Sequence[Message]) -> dict:
+    """One POST body: every embed; the mention of the first body that has one."""
+    body: dict = {
+        "embeds": [e for part, *_ in batch for e in part["embeds"]],
+        "allowed_mentions": {"parse": []},
+    }
+    for part, *_ in batch:
+        if "content" in part:
+            body["content"], body["allowed_mentions"] = part["content"], part["allowed_mentions"]
+            break
+    return body
 
 
 def escape(text: str) -> str:
@@ -105,12 +147,18 @@ def escape(text: str) -> str:
     return _MARKDOWN.sub(r"\\\1", text)
 
 
+def stamp(when: datetime) -> str:
+    """Discord renders this in each reader's own time zone; it must never go through escape()."""
+    unix = int(when.timestamp())
+    return f"<t:{unix}:f> (<t:{unix}:R>)"
+
+
 class DiscordNotifier:
     def __init__(self, settings, session=None, *, sleep=asyncio.sleep):
         self.settings, self.session, self.sleep = settings, session, sleep
-        self.queue: asyncio.Queue[tuple[dict, str]] = asyncio.Queue(
-            QUEUE_SIZE
-        )  # payload, plain text
+        # unbounded, notify() enforces QUEUE_SIZE for everything but claims
+        self.queue: asyncio.Queue[Message] = asyncio.Queue()
+        self._retry: list[Message] = []  # sent before the queue: lost messages, the one left over
         self.on_change: Callable[[], None] = lambda: None
         self.failing = 0  # HTTP status that made Discord refuse the webhook, 0 when fine
         self.dropped = 0
@@ -122,6 +170,8 @@ class DiscordNotifier:
         return {
             "configured": bool(url),
             "hint": url[-4:],
+            "mention": bool(self.settings.discord_mention),
+            "mention_hint": self.settings.discord_mention[-4:],
             "events": dict(self.settings.discord_events),
             "failing": self.failing,
             "dropped": self.dropped,
@@ -137,31 +187,37 @@ class DiscordNotifier:
         url: str = "",
         thumbnail: str = "",
         image: str = "",
-    ) -> None:
-        """Queue one message; each (event, key) fires once until clear() is called for it."""
+        plain: str = "",
+    ) -> bool:
+        """Queue one message; each (event, key) fires once until clear() is called for it.
+        `plain` is the text sent when Discord rejects the embed (default: `text`).
+        Returns whether it was queued."""
         if not self.settings.discord_url or self.failing:
-            return  # not counted as dropped: the card already says why nothing is sent
+            return False  # not counted as dropped: the card already says why nothing is sent
         if not self.settings.discord_events.get(event) or (event, key) in self._sent:
-            return
-        self._sent.add((event, key))
-        try:
-            self.queue.put_nowait(
-                (
-                    payload(event, text, fields=fields, url=url, thumbnail=thumbnail, image=image),
-                    text,
-                )
-            )
-        except asyncio.QueueFull:
-            # Forgotten again so a later notify can queue it. That only happens for events the
-            # miner repeats each refresh (needs_link, wont_finish, signed_out); claimed and
-            # new_campaign fire once, so a dropped one is lost.
-            self._sent.discard((event, key))
+            return False
+        if event != "claimed" and self.queue.qsize() >= QUEUE_SIZE:
+            # Not remembered, so a later notify can queue it. That only works for events the
+            # miner repeats each refresh (needs_link, wont_finish, signed_out); new_campaign
+            # fires once, so a dropped one is lost. A claim is never refused.
             if (event, key) not in self._dropped_keys:
                 self._dropped_keys.add((event, key))
                 self.dropped += 1
                 self.on_change()
-        else:
-            self._dropped_keys.discard((event, key))
+            return False
+        self._sent.add((event, key))
+        body = payload(
+            event,
+            text,
+            self.settings.discord_mention,
+            fields=fields,
+            url=url,
+            thumbnail=thumbnail,
+            image=image,
+        )
+        self.queue.put_nowait((body, plain or text, event, 0))
+        self._dropped_keys.discard((event, key))
+        return True
 
     def clear(self, event: str, key: str = "") -> None:
         self._sent.discard((event, key))
@@ -190,37 +246,92 @@ class DiscordNotifier:
             self.failing = failing
             self.on_change()
 
-    async def _deliver(self, body: dict, text: str) -> None:
+    async def _send(self, body: dict) -> int:
+        """Post once; a short 429 wait is honoured with one more try."""
         status, retry = await self._post(body)
+        if status == 429 and retry <= MAX_RETRY_AFTER:
+            await self.sleep(retry)
+            status, _ = await self._post(body)
+        return status
+
+    async def _as_text(self, item: Message, body: dict) -> list[Message]:
+        log.warning("Discord rejected the embed (HTTP 400), sent as text")
+        text = item[1]
+        content = f"{body['content']} {text}" if "content" in body else text
+        plain = {"content": content[:MAX_CONTENT], "allowed_mentions": body["allowed_mentions"]}
+        lost = await self._deliver([(plain, text, *item[2:])])
+        return [item] if lost else []  # retry the original, which has embeds
+
+    async def _deliver(self, batch: Sequence[Message]) -> list[Message]:
+        """Send the batch in one POST; return the messages Discord did not take and may take later."""
+        body = batch[0][0] if len(batch) == 1 else merge(batch)
+        status = await self._send(body)
         if status == 429:
-            if retry <= MAX_RETRY_AFTER:
-                await self.sleep(retry)
-                status, _ = await self._post(body)
-            if status == 429:
-                log.warning("Discord webhook failed: HTTP 429")
-                return
+            log.warning("Discord webhook failed: HTTP 429")
+            return list(batch)
         if 200 <= status < 300:
             if self.dropped and self.queue.empty():
                 self.dropped = 0  # the backlog is gone; the warning would be stale
                 self._dropped_keys.clear()
                 self.on_change()
-            return
+            return []
+        if status == 400 and len(batch) > 1:  # one bad embed must not sink the others
+            log.warning("Discord rejected a batch (HTTP 400), sending each message alone")
+            lost = []
+            for item in batch:
+                lost += await self._deliver([item])
+            return lost
         if status == 400 and "embeds" in body:  # one text retry; the plain body has no embeds
-            log.warning("Discord rejected the embed (HTTP 400), sent as text")
-            plain = {"content": text[:MAX_CONTENT], "allowed_mentions": {"parse": []}}
-            await self._deliver(plain, text)
-            return
+            return await self._as_text(batch[0], body)
         self._mark(status)
         log.warning("Discord webhook failed: %s", f"HTTP {status}" if status else "unreachable")
+        if status == 0 or status >= 500:
+            return list(batch)
+        if status not in REJECTED:  # e.g. 422: Discord will never take it
+            self.dropped += len(batch)
+            self.on_change()
+        return []
+
+    def _pop(self) -> Message | None:
+        if self._retry:
+            return self._retry.pop(0)
+        return None if self.queue.empty() else self.queue.get_nowait()
+
+    async def _next_batch(self) -> list[Message]:
+        """The next message plus what is already waiting (retries first), up to MAX_BATCH embeds
+        and under MAX_EMBED characters of embed text."""
+        first = self._pop() or await self.queue.get()
+        batch, size = [first], sum(embed_size(e) for e in first[0].get("embeds", []))
+        while len(batch) < MAX_BATCH and (item := self._pop()) is not None:
+            used = sum(embed_size(e) for e in item[0].get("embeds", []))
+            if size + used >= MAX_EMBED:
+                self._retry.insert(0, item)  # not a retry: it just did not fit
+                break
+            batch.append(item)
+            size += used
+        return batch
 
     async def run(self) -> None:
         while True:
-            body, text = await self.queue.get()
-            if self.settings.discord_url and not self.failing:
-                try:
-                    await self._deliver(body, text)
-                except Exception as error:  # the sender must outlive one bad delivery
-                    log.warning("Discord delivery failed: %s", type(error).__name__)
+            batch: list[Message] = []
+            try:
+                batch = await self._next_batch()
+                if not self.settings.discord_url or self.failing:
+                    continue
+                lost = await self._deliver(batch)
+            except Exception as error:  # the sender must outlive one bad delivery
+                log.warning("Discord delivery failed: %s", type(error).__name__)
+                # Limit: a fault in the middle of a 400 split resends messages already delivered
+                # (a duplicate beats a loss); upgrade to per-message tracking if duplicates show up live.
+                lost = batch  # kept or dropped like a lost batch, after the usual wait
+            # A claim is sent until it works; anything else gets one more try, then counts as dropped.
+            keep = [(*m[:3], m[3] + 1) for m in lost if m[2] == "claimed" or m[3] == 0]
+            if len(keep) < len(lost):
+                self.dropped += len(lost) - len(keep)
+                self.on_change()
+            if keep:
+                self._retry = keep + self._retry
+                await self.sleep(RETRY_DELAY)
 
     async def test(self) -> dict:
         status, _ = await self._post(payload("test", "KickDropFarmer test message"))

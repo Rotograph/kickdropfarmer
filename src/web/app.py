@@ -28,12 +28,12 @@ from starlette.websockets import WebSocketDisconnect
 
 from src.auth.session import SessionError, chromium_refuses, is_kick_domain, session_token
 from src.config import MAX_GAME_ID, MAX_PAUSE, parse_channel
-from src.discord import EVENTS, valid_url
+from src.discord import EVENTS, valid_mention, valid_url
 from src.kick.http import AuthError, KickError
 from src.web import auth as auth_module
 from src.web.auth import AuthAPI, AuthMiddleware, AuthSocketServer, WebAuth
 from src.web.diagnostics import diagnostics, filename, public_status
-from src.web.state import LogBuffer, snapshot
+from src.web.state import LogBuffer, followed_rows, snapshot
 
 
 NOVNC_DIR = Path("/usr/share/novnc")
@@ -108,6 +108,8 @@ class GameItem(BaseModel):
 class MiningRequest(BaseModel):
     game_order: list[GameItem] = Field(max_length=200)
     unlisted: Literal["mine", "skip"]
+    order: Literal["priority", "ending_soonest"]
+    mine_unlinked: StrictBool
 
     @model_validator(mode="after")
     def unique_ids(self):
@@ -124,6 +126,7 @@ class DiscordRequest(BaseModel):
     url: str | None = Field(None, max_length=2048)
     events: dict[Literal[tuple(EVENTS)], StrictBool] | None = None
     remove: bool = False
+    mention: str | None = Field(None, max_length=64)  # None keeps it, "" clears it
 
 
 class BlockedRequest(BaseModel):
@@ -140,7 +143,7 @@ class BlockedRequest(BaseModel):
 
 class IdleChannelsRequest(BlockedRequest):
     channels: list[Annotated[str, StringConstraints(pattern=r"^[a-z0-9_-]{1,50}$")]] = Field(
-        max_length=20
+        max_length=50
     )
 
 
@@ -247,6 +250,10 @@ def create_app(miner, login, auth: WebAuth, logs: LogBuffer):  # noqa: C901, PLR
     async def state():
         return snapshot(miner, login, logs)
 
+    @app.get("/api/followed")
+    async def followed_list():
+        return followed_rows(miner)  # cached lists only: no Kick request
+
     @app.get("/api/history")
     async def history():
         return {"claims": miner.claims}
@@ -296,7 +303,12 @@ def create_app(miner, login, auth: WebAuth, logs: LogBuffer):  # noqa: C901, PLR
 
     @app.post("/api/settings/mining")
     async def mining_settings(data: MiningRequest):
-        miner.set_mining([g.model_dump() for g in data.game_order], data.unlisted)
+        miner.set_mining(
+            [g.model_dump() for g in data.game_order],
+            data.unlisted,
+            data.order,
+            data.mine_unlinked,
+        )
         return {"success": True}
 
     @app.post("/api/settings/cases")
@@ -314,7 +326,12 @@ def create_app(miner, login, auth: WebAuth, logs: LogBuffer):  # noqa: C901, PLR
         url = (data.url or "").strip()
         if url and valid_url(url) is None:
             raise HTTPException(422, "invalid_webhook")  # never echo what was submitted
-        miner.set_discord(url or None, data.events, data.remove)
+        mention = None if data.mention is None else data.mention.strip()
+        if mention:
+            mention = valid_mention(mention)  # a copied <@id> is stored as the bare id
+            if mention is None:
+                raise HTTPException(400, "invalid_mention")  # never echo what was submitted
+        miner.set_discord(url or None, data.events, data.remove, mention)
         return {"success": True}
 
     @app.post("/api/discord/test")

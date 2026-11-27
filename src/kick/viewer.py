@@ -76,7 +76,7 @@ class ViewerWatch:
         session_factory=None,
         on_lost: Callable[[], None] | None = None,
     ):
-        if not isinstance(channel.livestream_id, int):
+        if not isinstance(channel.livestream_id, int) or channel.channel_id <= 0:
             raise ValueError("channel is not live")
         self.api, self.channel, self.url = api, channel, url
         self.handshake_every, self.watch_every = handshake_every, watch_every

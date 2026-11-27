@@ -62,6 +62,7 @@ class FakeAPI:
         self.channel_error = False
         self.followed_slugs: set[str] = {"a"}
         self.followed_error: Exception | None = None
+        self.followed_flags: dict[str, bool] = {}  # Kick's live flag per followed slug
         self.claim_result = None
         self.gate = None  # set to an Event to hold channel() and campaigns()
         self.waiting = False
@@ -83,6 +84,15 @@ class FakeAPI:
         self.category_live: dict[int, list[LiveChannel]] = {}
         self.category_calls: list[int] = []
         self.category_errors: dict[int, Exception] = {}
+        self.points_values: dict[str, int | None] = {}  # balance per slug; None: unknown shape
+        self.points_errors: dict[str, Exception] = {}
+        self.points_calls: list[str] = []
+
+    async def points(self, slug):
+        self.points_calls.append(slug)
+        if slug in self.points_errors:
+            raise self.points_errors[slug]
+        return self.points_values.get(slug)
 
     async def challenges(self):
         self.challenge_calls += 1
@@ -128,6 +138,8 @@ class FakeAPI:
                 r.claimed = r.id in self.claimed
 
     async def claim(self, campaign, reward):
+        if getattr(self, "claim_auth_error", False):
+            raise AuthError(401)
         if self.claim_result is not None:
             return self.claim_result
         self.claims.append((campaign.id, reward.id))
@@ -152,7 +164,7 @@ class FakeAPI:
     async def followed(self):
         if self.followed_error is not None:
             raise self.followed_error
-        return self.followed_slugs
+        return {s: self.followed_flags.get(s) for s in self.followed_slugs}
 
 
 class FakeWatch:
@@ -754,7 +766,7 @@ async def test_refused_claim_waits_for_the_refresh_pass(tmp_path):
 
 async def test_preference_switches_at_next_poll_unchanged_keeps_watch(tmp_path):
     channels = {"a": ChannelInfo("a", 1, 2, True, [7]), "b": ChannelInfo("b", 3, 4, True, [8])}
-    api = FakeAPI([camp("c1", 2), camp("c2", 48, channels=("b",), category=8)], channels)
+    api = FakeAPI([camp("c1", 5), camp("c2", 48, channels=("b",), category=8)], channels)
     miner = build(tmp_path, api)
     miner.refresh_every = 5  # only a preference change may end the pass early
     async with running(miner):
@@ -799,6 +811,134 @@ async def test_renewal_failure_still_clears_session(tmp_path):
     miner = build(tmp_path, api, renew=renew)
     await miner._handle_auth()
     assert not miner.sessions.present
+
+
+def renewal_miner(tmp_path, outcomes):
+    """A miner whose renew() pops `outcomes`: an exception is raised, anything else is a success."""
+    sent = []
+
+    async def renew(*, seed=None):
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return [{**COOKIES[0], "value": "new"}]
+
+    miner = build(tmp_path, FakeAPI([camp("c1")]), renew=renew)
+    miner.discord.notify = lambda event, text, key="", **kw: (
+        sent.append(event) if event == "signed_out" else None
+    )
+    miner._renew_outcomes = outcomes  # what is left: one entry gone per renew() call
+    return miner, sent
+
+
+@pytest.mark.parametrize(
+    "error",
+    [SessionError("BROWSER_START"), TimeoutError(), OSError()],
+    ids=lambda e: type(e).__name__,
+)
+async def test_a_passing_renewal_failure_keeps_the_session(tmp_path, error):
+    miner, sent = renewal_miner(tmp_path, [error])
+    await miner._handle_auth()
+    assert miner.sessions.present and sent == []
+    assert miner.state == "idle" and "renewal failed" in miner.reason
+
+
+async def test_a_missing_login_in_the_profile_signs_out(tmp_path):
+    miner, sent = renewal_miner(tmp_path, [SessionError("LOGIN_MISSING")])
+    await miner._handle_auth()
+    assert not miner.sessions.present and sent == ["signed_out"]
+
+
+async def test_renewal_that_keeps_failing_signs_out(tmp_path):
+    miner, sent = renewal_miner(tmp_path, [SessionError("BROWSER_START")] * 3)
+    for _ in range(2):
+        await miner._handle_auth()
+        assert miner.sessions.present
+    await miner._handle_auth()
+    assert not miner.sessions.present and sent == ["signed_out"]
+
+
+async def test_a_good_renewal_restarts_the_failure_count(tmp_path):
+    fail = SessionError("BROWSER_START")
+    miner, sent = renewal_miner(tmp_path, [fail, fail, "ok", fail])
+    for _ in range(4):
+        miner.clock[0] += 10  # past refresh_every, or _renewed_at sends it to the 401 branch
+        await miner._handle_auth()
+    assert miner.sessions.present and sent == []
+
+
+async def test_a_session_kick_accepts_restarts_the_failure_count(tmp_path):
+    fail = SessionError("BROWSER_START")
+    miner, sent = renewal_miner(tmp_path, [fail, fail, fail])
+    miner.api.auth_error = True
+    async with running(miner):
+        await until(lambda: len(miner._renew_outcomes) == 2)  # one failed renewal
+        miner.api.auth_error = False  # progress and claims take the session again
+        await until(lambda: miner._renewal_failures == 0)
+        miner.api.auth_error = True
+        await until(lambda: len(miner._renew_outcomes) == 0)
+        await asyncio.sleep(0.02)
+    assert miner.sessions.present and sent == []
+
+
+async def test_claims_that_keep_answering_401_still_sign_out(tmp_path):
+    # Progress works but the claim route rejects the session: the count must not reset.
+    fail = SessionError("BROWSER_START")
+    miner, sent = renewal_miner(tmp_path, [fail, fail, fail])
+    miner.api.progress_minutes = {"c1-r": 60}
+    miner.api.claim_auth_error = True
+    async with running(miner):
+        await until(lambda: not miner.sessions.present)
+    assert sent == ["signed_out"] and miner._renew_outcomes == []
+
+
+async def test_a_poll_that_keeps_answering_401_still_signs_out(tmp_path):
+    # Refresh and claims work; only the watch's own progress poll rejects the session.
+    fail = SessionError("BROWSER_START")
+    miner, sent = renewal_miner(tmp_path, [fail, fail, fail])
+    refresh = miner.api.progress
+
+    async def progress(campaigns):
+        if miner.state == "watching":
+            raise AuthError(401)
+        await refresh(campaigns)
+
+    miner.api.progress = progress
+    async with running(miner):
+        await until(lambda: not miner.sessions.present)
+    assert sent == ["signed_out"] and miner._renew_outcomes == []
+
+
+async def test_a_pasted_session_starts_with_a_clean_renewal_record(tmp_path):
+    miner, sent = renewal_miner(tmp_path, [SessionError("BROWSER_START")])
+    await miner._handle_auth()
+    assert miner._renewal_failures == 1
+    await miner._accept([{**COOKIES[0], "value": "pasted"}])
+    assert miner._renewal_failures == 0 and miner._renew_failed_at is None
+
+
+async def test_a_paste_during_a_failing_renewal_keeps_a_clean_record(tmp_path):
+    miner = None
+
+    async def renew(*, seed=None):
+        await miner._accept([{**COOKIES[0], "value": "pasted"}])  # pasted while Chromium runs
+        raise SessionError("BROWSER_START")
+
+    miner = build(tmp_path, FakeAPI([camp("c1")]), renew=renew)
+    await miner._handle_auth()
+    assert miner.sessions.token() == "pasted"
+    assert miner._renewal_failures == 0 and miner._renew_failed_at is None
+
+
+async def test_a_wake_does_not_renew_again_before_the_next_refresh(tmp_path):
+    fail = SessionError("BROWSER_START")
+    miner, sent = renewal_miner(tmp_path, [fail, fail, fail])
+    for _ in range(3):
+        miner.wake()  # a settings change ends the retry wait at once
+        await miner._handle_auth()
+    assert len(miner._renew_outcomes) == 2  # one Chromium start, not three
+    assert miner.sessions.present and sent == []
+    assert "renewal failed" in miner.reason
 
 
 async def test_skip_reasons_reset_every_selection(tmp_path):
@@ -1119,7 +1259,7 @@ async def test_failed_renewal_clears_after_a_rejected_paste_in_flight(tmp_path):
         raise AuthError(401)
 
     async def renew(*, seed=None):
-        raise RuntimeError("no login in the profile")
+        raise SessionError("LOGIN_MISSING")  # no login in the profile
 
     api.progress = rejecting
     miner.renew = renew
@@ -1276,7 +1416,7 @@ async def test_set_mining_saves_and_reselects_to_listed_game(tmp_path):
     miner.refresh_every = 5
     async with running(miner):
         await until(lambda: miner.target is not None and miner.target.campaign.id == "c1")
-        miner.set_mining([{"id": 8, "name": "Other"}], "skip")
+        miner.set_mining([{"id": 8, "name": "Other"}], "skip", "priority", False)
         await until(lambda: miner.target is not None and miner.target.campaign.id == "c2")
     saved = Settings.load(tmp_path / "settings.json")
     assert saved.game_order == [{"id": 8, "name": "Other"}] and saved.unlisted == "skip"
@@ -1291,7 +1431,7 @@ async def test_set_mining_rolls_back_when_save_fails(tmp_path):
 
     miner.settings.save = broken
     with pytest.raises(OSError):
-        miner.set_mining([{"id": 7, "name": "G"}], "skip")
+        miner.set_mining([{"id": 7, "name": "G"}], "skip", "priority", False)
     assert miner.settings.game_order == [] and miner.settings.unlisted == "mine"
 
 
@@ -1867,10 +2007,12 @@ async def test_skipping_the_watched_game_during_a_backoff_stops_the_watch(tmp_pa
     async with running(miner):
         await until(lambda: miner.state == "idle" and "500" in miner.reason)
         watch = miner.viewers[-1]
-        miner.set_mining([{"id": 7, "name": "G"}, {"id": 8, "name": "Other"}], "skip")
+        miner.set_mining(
+            [{"id": 7, "name": "G"}, {"id": 8, "name": "Other"}], "skip", "priority", False
+        )
         await asyncio.sleep(0.2)
         assert not watch.cancelled  # its game is still listed
-        miner.set_mining([{"id": 8, "name": "Other"}], "skip")
+        miner.set_mining([{"id": 8, "name": "Other"}], "skip", "priority", False)
         await until(lambda: watch.cancelled)
 
 
@@ -2270,13 +2412,12 @@ async def test_the_watching_line_says_why_the_channel_was_chosen(tmp_path, caplo
 
 
 async def test_a_watched_channel_outside_the_list_shows_the_working_thumbnail(tmp_path):
-    # A followed extra is not in the category list; its added Channels row must not carry the
-    # channel API's stream.kick.com thumbnail, which Kick blocks, ahead of the working one.
+    # A followed extra is not in the category list; its added Channels row carries the
+    # livestream route's thumbnail.
     from types import SimpleNamespace
 
-    blocked = "https://stream.kick.com/thumbnails/livestream/1/thumb0/video_thumbnail/thumb0.jpg"
     works = "https://images.kick.com/video_thumbnails/x/720.webp"
-    channels = {"a": ChannelInfo("a", 1, 2, True, [7], thumbnail=blocked)}
+    channels = {"a": ChannelInfo("a", 1, 2, True, [7])}
     api = FakeAPI([camp("c1", channels=())], channels)  # category-wide, empty listing
     api.thumbs["a"] = works
     miner = build(tmp_path, api)
@@ -2295,26 +2436,26 @@ async def test_a_watched_channel_outside_the_list_shows_the_working_thumbnail(tm
         (("a",), "", ""),  # own list, the livestream route had no picture
     ],
 )
-async def test_the_channel_apis_blocked_thumbnail_never_reaches_the_hero_or_discord(
+async def test_the_hero_picture_comes_from_the_list_or_the_livestream_route(
     tmp_path, listed, fetched, hero
 ):
     from types import SimpleNamespace
 
-    blocked = "https://stream.kick.com/thumbnails/livestream/1/thumb0/video_thumbnail/thumb0.jpg"
-    channels = {"a": ChannelInfo("a", 1, 2, True, [7], thumbnail=blocked)}
+    channels = {"a": ChannelInfo("a", 1, 2, True, [7])}
     api = FakeAPI([camp("c1", channels=listed)], channels)
     api.thumbs["a"] = fetched
     miner = build(tmp_path, api)
     miner.settings.discord_events["watching"] = True
     images = []
-    miner.discord.notify = lambda event, text, key="", **kw: images.append(kw.get("image"))
+    miner.discord.notify = lambda event, text, key="", **kw: (
+        images.append(kw.get("image")) if event == "watching" else None
+    )
     login = SimpleNamespace(status=lambda: {})
     async with running(miner):
-        await until(lambda: miner.state == "watching" and miner.channels)
+        await until(lambda: miner.state == "watching" and miner.channels and images)
         shown = snapshot(miner, login, LogBuffer())["target"]["thumbnail"]
-        rows = [c.thumbnail for c in miner.channels]
-    assert blocked not in rows and blocked not in images
     assert (shown.split("//")[-1].split(".")[0] if shown else "") == hero
+    assert images and all(image == shown for image in images)  # Discord shows the same picture
 
 
 async def test_a_new_watch_reads_the_stream_thumbnail_once(tmp_path):
@@ -2357,7 +2498,7 @@ async def test_a_refused_follow_scan_keeps_the_running_watch(tmp_path):
     # "a": a refused lookup of the watched channel itself keeps it without raising
     # (test_selection: test_a_failed_lookup_of_the_current_channel_keeps_it).
     channels = {"a": ChannelInfo("a", 1, 2, True, [7]), "f": ChannelInfo("f", 3, 4, True, [7])}
-    c1, c2 = camp("c1", 2, channels=("a",)), camp("c2", 48, channels=("f",))
+    c1, c2 = camp("c1", 5, channels=("a",)), camp("c2", 48, channels=("f",))
     api = RefusingFollowAPI([c1, c2], channels)
     api.refuse = True
     miner = build(tmp_path, api)
@@ -2386,7 +2527,7 @@ async def test_the_target_is_always_in_its_own_list(tmp_path):
     # "a" is a followed channel outside the category results
     api = ThinCategoryAPI(
         [camp("c1", channels=())],
-        {"a": ChannelInfo("a", 1, 2, True, [7], "A", "Mine", 12, "https://x/a.webp")},
+        {"a": ChannelInfo("a", 1, 2, True, [7], "A", "Mine", 12)},
     )
     miner = build(tmp_path, api)
     async with running(miner):
@@ -2413,6 +2554,46 @@ def test_queue_is_the_order_the_pick_uses(tmp_path):
     assert [c.id for c in miner.queue()] == ["soon", "late"]
     miner.settings.disabled_campaigns = ["soon"]
     assert [c.id for c in miner.queue()] == ["late"]
+
+
+def deadline_campaigns():
+    # c1 is starred and needs 300 min; c2 needs 180 min and ends in 6 h: c1 first would miss c2
+    first = camp("c1", 24, rewards=[Reward("c1-r", "R", "", 300)])
+    second = camp("c2", 6, rewards=[Reward("c2-r", "R", "", 180)])
+    return [first, second]
+
+
+def test_ranking_marks_the_urgent_campaign_and_queue_follows_it(tmp_path):
+    miner = build(tmp_path, FakeAPI([]))
+    miner.campaigns = deadline_campaigns()
+    miner.settings.preferred_campaigns = ["c1"]
+    ranking = miner.ranking()
+    assert [c.id for c in ranking.order] == ["c2", "c1"] and ranking.urgent == {"c2"}
+    assert [c.id for c in miner.queue()] == ["c2", "c1"]
+
+
+async def test_the_watching_line_gives_the_deadline_of_an_urgent_target(tmp_path, caplog):
+    miner = build(tmp_path, FakeAPI(deadline_campaigns()))
+    miner.settings.preferred_campaigns = ["c1"]
+    with caplog.at_level("INFO", logger="src.miner"):
+        async with running(miner):
+            await until(lambda: miner.state == "watching")
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Watching ")]
+    ends = "ends 2026-10-15 18:00 UTC, 180 min left to watch"
+    assert lines == [f"Watching a for c2 (followed; {ends}), may also count for c1"]
+
+
+async def test_the_watching_line_of_an_urgent_target_without_other_parts(tmp_path, caplog):
+    api = FakeAPI(deadline_campaigns())
+    api.followed_slugs = set()
+    miner = build(tmp_path, api)
+    miner.settings.preferred_campaigns = ["c1"]
+    with caplog.at_level("INFO", logger="src.miner"):
+        async with running(miner):
+            await until(lambda: miner.state == "watching")
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Watching ")]
+    ends = "ends 2026-10-15 18:00 UTC, 180 min left to watch"
+    assert lines == [f"Watching a for c2 ({ends}), may also count for c1"]
 
 
 def session(value, expires=None):
@@ -3275,8 +3456,8 @@ async def test_followed_idle_lookups_stop_after_ten_per_pass_and_rotate(tmp_path
         await until(lambda: api.campaign_calls >= 3)
         await until(lambda: len([s for s in api.channel_calls if s in names]) >= 20)
     looked = [s for s in api.channel_calls if s in names]
-    # each pass looks up ten, starting where the last one stopped
-    assert looked[:20] == names[:10] + names[10:] + names[:8]
+    # no ranked channels: each pass looks up ten follows, starting where the last one stopped
+    assert looked[:20] == names[:10] + [*names[10:], *names[:8]]
     assert miner.viewers == []
 
 
@@ -3291,8 +3472,8 @@ async def test_followed_idle_window_resumes_on_the_live_channel(tmp_path):
         await until(lambda: api.campaign_calls >= calls + 3)
         assert idle_slug(miner) == names[11] and len(miner.viewers) == 1
     looked = [s for s in api.channel_calls if s in names]
-    assert looked[:12] == names
-    assert set(looked[12:]) == {names[11]}  # later passes ask the live follow first and keep it
+    assert looked[:12] == names[:12]
+    assert names[11] in looked[12:]  # later passes ask the watched follow again and keep it
 
 
 async def test_refused_lookup_keeps_an_idle_watch_on_a_follow_past_the_window(tmp_path):
@@ -3317,7 +3498,151 @@ async def test_every_listed_idle_channel_is_tried(tmp_path):
     api.channels["c19"] = live("c19")
     async with running(miner):
         await until(lambda: idle_slug(miner) == "c19")
-    assert [s for s in api.channel_calls if s in names][:20] == names
+    assert set(api.channel_calls) >= set(names)  # the windows reach the last one within 3 passes
+
+
+def ranked_miner(tmp_path, ranked=(), follows=(), liv=()):
+    """`ranked` is the idle list, `follows` the unranked follows; `liv` are the live ones."""
+    channels = {n: live(n) if n in liv else offline(n) for n in [*ranked, *follows]}
+    miner, api = idle_miner(tmp_path, idle=ranked, **channels)
+    api.followed_slugs = set(follows)
+    return miner, api
+
+
+def asked(api, miner):
+    """The list and follow lookups since the last call (the mining channel "a" left out)."""
+    names = {*miner.settings.idle_channels, *api.followed_slugs}
+    calls = [c for c in api.channel_calls if c in names]
+    api.channel_calls.clear()
+    return calls
+
+
+async def test_idle_ranked_then_follows(tmp_path):
+    miner, api = ranked_miner(tmp_path, ["r1"], ["f1"], liv=["f1"])
+    await prime(miner)
+    assert (await miner._idle_pick()).slug == "f1"  # before: a ranked list ignored the follows
+
+
+async def test_idle_rank_order_wins(tmp_path):
+    miner, api = ranked_miner(tmp_path, ["r1", "r2"], ["f0"], liv=["r1", "r2", "f0"])
+    await prime(miner)
+    assert (await miner._idle_pick()).slug == "r1" and asked(api, miner) == ["r1"]
+    api.channels["r1"] = offline("r1")
+    assert (await miner._idle_pick()).slug == "r2"  # ranked before any follow, "f0" sorts first
+    assert asked(api, miner) == ["r1", "r2"]
+
+
+async def test_idle_lookups_capped(tmp_path):
+    ranked = [f"r{i:02}" for i in range(50)]
+    follows = [f"f{i:03}" for i in range(200)] + ["zlive"]
+    miner, api = ranked_miner(tmp_path, ranked, follows)
+    await prime(miner)
+    passes = []
+    for _ in range(3):
+        assert await miner._idle_pick() is None
+        passes.append(asked(api, miner))
+    assert [len(p) for p in passes] == [10, 10, 10]
+    assert passes[0] == ranked[:8] + ["f000", "f001"]  # top 5, 3 ranked, 2 unranked
+    assert passes[1] == ranked[:5] + ranked[8:11] + ["f002", "f003"]  # the window moved on
+    api.channels["zlive"] = live("zlive")
+    await miner._start_watch(live("zlive"), "websocket")
+    asked(api, miner)
+    miner._idle_cursor = {"r": 0, "u": 0}
+    assert (await miner._idle_pick()).slug == "zlive"
+    # a watch below all of them: top 5, 3 ranked, 1 unranked, then its own lookup
+    assert asked(api, miner) == ["zlive", *ranked[:8], "f000"]  # its own lookup comes first
+    await miner._stop_watch()
+
+
+async def test_idle_follows_alone_scan_ten_new_ones_per_pass(tmp_path):
+    follows = [f"f{i:02}" for i in range(30)]
+    miner, api = ranked_miner(tmp_path, [], follows, liv=["f25"])
+    await prime(miner)
+    passes, found = [], None
+    for _ in range(3):
+        found = found or await miner._idle_pick()
+        passes.append(asked(api, miner))
+    assert passes == [follows[:10], follows[10:20], follows[20:26]]  # the walk ends at f25
+    assert found is not None and found.slug == "f25"
+
+
+async def test_idle_few_ranked_leave_the_rest_of_the_budget_to_follows(tmp_path):
+    ranked = ["r1", "r2", "r3"]
+    follows = [f"f{i:02}" for i in range(30)]
+    miner, api = ranked_miner(tmp_path, ranked, follows)
+    await prime(miner)
+    passes = []
+    for _ in range(2):
+        assert await miner._idle_pick() is None
+        passes.append(asked(api, miner))
+    assert passes == [ranked + follows[:7], ranked + follows[7:14]]
+
+
+async def test_idle_only_checks_above_current(tmp_path):
+    ranked = [f"r{i}" for i in range(1, 8)]
+    miner, api = ranked_miner(tmp_path, ranked, liv=["r4", "r5", "r6"])
+    await prime(miner)
+    await miner._start_watch(live("r4"), "websocket")
+    asked(api, miner)
+    assert (await miner._idle_pick()).slug == "r4"
+    assert asked(api, miner) == ["r4", "r1", "r2", "r3"]  # the running channel first
+    await miner._stop_watch()
+
+
+async def test_idle_current_offline_tries_below(tmp_path):
+    ranked = [f"r{i}" for i in range(1, 10)]
+    miner, api = ranked_miner(tmp_path, ranked, liv=["r4", "r7", "r8"])
+    await prime(miner)
+    await miner._start_watch(live("r4"), "websocket")
+    api.channels["r4"] = offline("r4")
+    asked(api, miner)
+    assert (await miner._idle_pick()).slug == "r7"  # in the same pass
+    assert asked(api, miner) == ["r4", "r1", "r2", "r3", "r5", "r6", "r7"]  # r4 first, offline
+    await miner._stop_watch()
+
+
+async def test_idle_top_ranks_checked_every_pass(tmp_path):
+    ranked = [f"r{i:02}" for i in range(12)]
+    miner, api = ranked_miner(tmp_path, ranked)
+    await prime(miner)
+    for _ in range(4):
+        assert await miner._idle_pick() is None
+        assert asked(api, miner)[:5] == ranked[:5]
+
+
+async def test_idle_ranked_remainder_has_own_cursor(tmp_path):
+    ranked = [f"r{i:02}" for i in range(50)]
+    miner, api = ranked_miner(tmp_path, ranked, [f"f{i:03}" for i in range(200)], liv=["r39"])
+    await prime(miner)
+    found = None
+    for _ in range(15):
+        found = found or await miner._idle_pick()
+    assert found is not None and found.slug == "r39"
+
+
+async def test_idle_rotates_under_daily_fallback(tmp_path):
+    ranked = [f"r{i:02}" for i in range(12)]
+    follows = [f"f{i:02}" for i in range(12)]
+    miner, api = daily_miner(
+        tmp_path, idle=ranked, follows=follows, **{n: offline(n) for n in ranked + follows}
+    )
+    await prime(miner)
+    first = await miner._idle_pick()
+    assert first is not None and first.slug == "cat1" and miner._idle_daily
+    await miner._start_watch(first, "websocket")  # a fallback counts as no running watch
+    seen = asked(api, miner)
+    assert seen[:8] == ranked[:8]
+    assert (await miner._idle_pick()).slug == "cat1"
+    assert asked(api, miner)[5:] == ranked[8:11] + ["f02", "f03"]
+    await miner._stop_watch()
+
+
+async def test_followed_live_flag_skips_offline(tmp_path):
+    miner, api = ranked_miner(tmp_path, [], ["f1", "f2", "f3"], liv=["f3"])
+    api.followed_flags = {"f1": False, "f2": False, "f3": True}
+    await prime(miner)
+    assert (await miner._idle_pick()).slug == "f3"
+    assert asked(api, miner) == ["f3"]  # no lookup for the two flagged offline
 
 
 @pytest.mark.parametrize("refused", ["live", "before"])
@@ -3664,11 +3989,11 @@ async def test_daily_reward_watches_a_category_channel_when_nothing_else_is_live
             calls = api.campaign_calls
             await until(lambda: api.campaign_calls >= calls + 3)
             assert idle_slug(miner) == "cat1" and not task.done()
-            assert miner.state == "idle" and "for the daily reward" in miner.reason
+            assert miner.state == "idle" and "for Watch 60 minutes" in miner.reason
     assert [w.args[0].slug for w in miner.viewers] == ["cat1"] and miner.browsers == []
     assert miner.daily_left == 50
-    assert daily_lines(caplog) == [
-        "Nothing live on your list or follows; watching cat1 for the daily reward (50 min left)"
+    assert case_lines(caplog, "Nothing live on your list") == [
+        "Nothing live on your list or follows; watching cat1 for Watch 60 minutes (50 min left)"
     ]
     assert "Nothing to mine, idle watching cat1" not in [r.getMessage() for r in caplog.records]
 
@@ -3897,8 +4222,21 @@ async def test_daily_progress_is_logged_per_step_and_period(tmp_path, caplog, re
             elif reading != "error":
                 api.challenge_items = [daily(progress=reading[0], threshold=reading[1])]
             await miner._open_cases()
-    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Daily reward:")]
-    assert lines == [f"Daily reward: {text} min" for text in logged]
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().endswith(" min")]
+    assert lines == [f"Watch 60 minutes: {text} min" for text in logged]
+
+
+async def test_daily_progress_log_names_the_case_that_needs_the_most(tmp_path, caplog):
+    miner, api = daily_miner(tmp_path)
+    api.challenge_items = [
+        replace(daily(threshold=60, progress=20), id="a", name="Daily Reward"),
+        replace(daily(threshold=180, progress=20), id="b", name="Sunset Reward Case"),
+    ]
+    with caplog.at_level("INFO", logger="src.miner"):
+        await miner._open_cases()
+    messages = [r.getMessage() for r in caplog.records]
+    assert "Sunset Reward Case: 20/180 min" in messages
+    assert not any(m.startswith("Daily reward:") for m in messages)
 
 
 @pytest.mark.parametrize(
@@ -3949,10 +4287,178 @@ async def test_a_mineable_campaign_replaces_the_daily_fallback(tmp_path):
         assert miner.idle_channel is None and miner.viewers[0].cancelled
 
 
+def case(cid="s", progress=10, threshold=180, recurrence="one_off", name="Sunset"):
+    return Challenge(
+        cid, name, "in_progress", recurrence, "2026-10-16T00:00:00Z", threshold, progress
+    )
+
+
+def case_lines(caplog, text):
+    return [r.getMessage() for r in caplog.records if text in r.getMessage()]
+
+
+async def case_clock_on(miner, slug, cid="d"):
+    """Wait until the stall clock of a case runs on this channel."""
+    await until(lambda: miner._case_clock.get(cid, ("",))[0] == slug)
+
+
+async def test_one_off_case_counts_after_progress_rises(tmp_path):
+    miner, api = daily_miner(tmp_path, idle=("live",), live=live("live"))
+    api.challenge_items = [case(progress=10)]
+    async with running(miner):
+        await until(lambda: idle_slug(miner) == "live")
+        await until(lambda: miner.cases)
+        assert miner.daily_left is None  # listed, not counted: nothing showed it moves
+        assert [r["counted"] for r in miner.case_rows()] == [False]
+        api.challenge_items = [case(progress=40)]
+        miner.clock[0] += 1800  # no await in between: the read sees 30 minutes passed for 30
+        await until(lambda: miner.daily_left == 140)
+        assert miner.daily_case == "Sunset"
+        assert [r["counted"] for r in miner.case_rows()] == [True]
+
+
+async def test_case_need_is_largest_open_case(tmp_path):
+    miner, api = daily_miner(tmp_path)
+    api.challenge_items = [
+        daily(),
+        case("big", progress=0, recurrence="daily", name="Big"),
+        case("one", progress=0),
+    ]
+    await miner._open_cases()
+    assert (miner.daily_left, miner.daily_case) == (180, "Big")
+    rows = miner.case_rows()
+    assert [(r["name"], r["counted"]) for r in rows] == [
+        ("Watch 60 minutes", True),
+        ("Big", True),
+        ("Sunset", False),
+    ]
+    assert set(rows[0]) == {
+        "name",
+        "status",
+        "recurrence",
+        "progress",
+        "threshold",
+        "ends_at",
+        "counted",
+    }
+
+
+async def test_daily_case_stall_switches_channel_then_retries(tmp_path, caplog):
+    miner, api = daily_miner(tmp_path, found=("cat1", "cat2"))
+    with caplog.at_level("INFO", logger="src.miner"):
+        async with running(miner):
+            await until(lambda: idle_slug(miner) == "cat1")
+            await case_clock_on(miner, "cat1")
+            miner.clock[0] += 2701
+            await until(lambda: idle_slug(miner) == "cat2")
+            assert "case:cat1" in miner.failed and miner.daily_left == 50  # still counted
+            assert case_lines(caplog, "does not count watch time on cat1, trying another") == [
+                "Watch 60 minutes does not count watch time on cat1, trying another channel"
+            ]
+            await case_clock_on(miner, "cat2")  # the clock restarted on the new channel
+            await asyncio.sleep(0.2)
+            assert idle_slug(miner) == "cat2"
+            # a failed read changes nothing: the clock keeps its start (it used to restart)
+            since = miner._case_clock["d"]
+            api.challenge_error = KickError(500)
+            calls = api.challenge_calls
+            await until(lambda: api.challenge_calls > calls + 1)
+            api.challenge_error = None
+            await asyncio.sleep(0.2)
+            assert miner._case_clock["d"] == since and idle_slug(miner) == "cat2"
+            miner.clock[0] += 2701  # cat1 has cooled down by now: tried again
+            await until(lambda: idle_slug(miner) == "cat1")
+    assert miner.daily_left == 50
+
+
+async def test_case_stall_never_cools_mining_or_idle(tmp_path, caplog):
+    miner, api = daily_miner(tmp_path, idle=("live",), live=live("live"))
+    miner.failed["case:a"] = miner.monotonic()  # a case cooldown never hides a mined channel
+    # A 45-minute jump would trip the stall detector, and the browser switch restarts the viewer
+    # (a gap that resets the case clock); this test is about the flat case alone.
+    miner._detector.stalled = lambda minutes, now: False
+    api.channels["a"] = ChannelInfo("a", 1, 2, True, [7])
+    with caplog.at_level("INFO", logger="src.miner"):
+        async with running(miner):
+            await until(lambda: miner.target is not None and miner.state == "watching")
+            await case_clock_on(miner, "a")
+            miner.clock[0] += 2701
+            await until(lambda: case_lines(caplog, "has not moved for 45 min on a"))
+            miner.clock[0] += 2701
+            await asyncio.sleep(0.2)
+            api.channels["a"] = offline("a")
+            await until(lambda: idle_slug(miner) == "live")
+            await case_clock_on(miner, "live")
+            miner.clock[0] += 2701
+            await until(lambda: case_lines(caplog, "has not moved for 45 min on live"))
+    assert not [k for k in miner.failed if k != "case:a" and k.startswith("case:")]
+    assert len(case_lines(caplog, "has not moved for 45 min on a")) == 1
+    assert len(case_lines(caplog, "has not moved for 45 min")) == 2
+
+
+async def test_one_off_case_stops_after_second_stall(tmp_path, caplog):
+    miner, api = daily_miner(tmp_path, idle=("live",), found=("cat1", "cat2"), live=live("live"))
+    api.challenge_items = [case(progress=10)]
+    with caplog.at_level("INFO", logger="src.miner"):
+        async with running(miner):
+            await until(lambda: idle_slug(miner) == "live")
+            await until(lambda: miner._case_seen.get("s") == 10)
+            api.challenge_items = [case(progress=20)]
+            miner.clock[0] += 600
+            await until(lambda: miner.daily_left == 160)
+            api.channels["live"] = offline("live")
+            await until(lambda: idle_slug(miner) == "cat1")
+            await case_clock_on(miner, "cat1", "s")
+            miner.clock[0] += 2701
+            await until(lambda: idle_slug(miner) == "cat2")
+            await case_clock_on(miner, "cat2", "s")
+            miner.clock[0] += 2701
+            await until(lambda: miner.daily_left is None)
+            assert case_lines(caplog, "Sunset does not count watch time, leaving it until it moves")
+            await until(lambda: miner.viewers[-1].cancelled)
+            api.challenge_items = [case(progress=30)]  # it moves: counted again
+            miner.clock[0] += 600
+            await until(lambda: miner.daily_left == 150)
+
+
+async def test_cases_met_returns_to_idle(tmp_path):
+    miner, api = daily_miner(tmp_path, idle=("live",), live=offline("live"))
+    async with running(miner):
+        await until(lambda: idle_slug(miner) == "cat1")
+        api.challenge_items = [daily(status="claimable", progress=60)]
+        await until(lambda: miner.viewers[0].cancelled and miner.daily_left is None)
+        api.channels["live"] = live("live")
+        await until(lambda: idle_slug(miner) == "live")
+
+
+async def test_cases_listed_once_per_day(tmp_path, caplog):
+    miner, api = daily_miner(tmp_path)
+    api.challenge_items = [daily(), case(progress=5)]
+    day = [NOW]
+    miner.now = lambda: day[0]
+    with caplog.at_level("INFO", logger="src.miner"):
+        await miner._open_cases()
+        await miner._open_cases()
+        day[0] = NOW + timedelta(hours=13)
+        await miner._open_cases()
+    assert (
+        case_lines(caplog, "Cases:")
+        == ["Cases: Watch 60 minutes 10/60 min (daily), Sunset 5/180 min (one_off)"] * 2
+    )
+
+
+async def test_daily_case_kept(tmp_path):
+    miner, api = daily_miner(tmp_path)
+    api.challenge_items = [Challenge("g", "Sunset Reward Case", "in_progress", "daily", "", 180, 0)]
+    async with running(miner):
+        await until(lambda: idle_slug(miner) == "cat1")
+        assert miner.daily_left == 180 and "for Sunset Reward Case" in miner.reason
+
+
 async def prime(miner):
     """One refresh's worth of state, so a test can call _idle_pick pass by pass."""
     miner.campaigns = await miner.api.campaigns()
-    miner.followed = await miner.api.followed()
+    await miner._refresh_followed()
     await miner._open_cases()
 
 
@@ -4216,3 +4722,691 @@ async def test_the_poll_logs_why_it_leaves_a_channel(tmp_path, caplog, change, t
 )
 def test_idle_text(reasons, text):
     assert idle_text(reasons) == text
+
+
+class ScriptedAPI(FakeAPI):
+    """campaigns() answers `script` first (True = no campaigns), then the source; it records the
+    miner's list and state as each call starts, which is what the previous answer left behind."""
+
+    def __init__(self, campaigns):
+        super().__init__(campaigns)
+        self.script: list[bool] = []
+        self.miner = None
+        self.before: list[tuple[int, str]] = []
+
+    async def campaigns(self):
+        self.before.append((len(self.miner.campaigns), self.miner.state))
+        if self.script and self.script.pop(0):
+            self.campaign_calls += 1
+            return []
+        return await super().campaigns()
+
+
+async def test_an_empty_campaign_answer_keeps_the_watch(tmp_path):
+    api = ScriptedAPI([camp("c1")])
+    miner = api.miner = build(tmp_path, api)
+    async with running(miner):
+        await until(lambda: miner.state == "watching")
+        calls = api.campaign_calls
+        # two empty answers, a full one (the count restarts), two more empty ones
+        api.script = [True, True, False, True, True]
+        await until(lambda: api.campaign_calls >= calls + 7)
+        assert miner.state == "watching" and miner.target.channel.slug == "a"
+    assert all(count == 1 and state != "idle" for count, state in api.before[1:])
+
+
+async def test_three_empty_campaign_answers_go_idle(tmp_path):
+    api = ScriptedAPI([camp("c1")])
+    miner = api.miner = build(tmp_path, api)
+    async with running(miner):
+        await until(lambda: miner.state == "watching")
+        calls = api.campaign_calls
+        api.script = [True] * 100
+        await until(lambda: miner.campaigns == [])
+        assert api.campaign_calls - calls >= 3
+        await until(lambda: miner.state == "idle")
+
+
+# --- Link state in the miner ---
+
+
+def sponsor(cid, org="org1", ends_in_h=24, status="active", rewards=None, **kw):
+    campaign = camp(cid, ends_in_h, status=status, rewards=rewards, **kw)
+    campaign.link_url, campaign.organization, campaign.organization_id = "https://link", "Acme", org
+    return campaign
+
+
+def two_rewards(cid, done=(1,)):
+    """Two named rewards; the ones at `done` indexes have the progress of a finished reward."""
+    return [Reward(f"{cid}-r{i}", f"Name{i}", "", 60, 1.0 if i in done else 0.0) for i in (1, 2)]
+
+
+BARE_400 = ClaimResult(False, message="Kick request failed with HTTP 400", status=400)
+
+
+def link_miner(tmp_path, *campaigns, **link_state):
+    api = FakeAPI(list(campaigns))
+    miner = build(tmp_path, api)
+    miner.campaigns = [replace(c, rewards=[replace(r) for r in c.rewards]) for c in campaigns]
+    miner.settings.link_state.update(link_state)
+    return miner, api
+
+
+def queued(miner):
+    return [c.id for c in miner.queue()]
+
+
+async def test_link_refused_campaign_not_mined(tmp_path):
+    miner, _ = link_miner(tmp_path, sponsor("c1", rewards=two_rewards("c1", (1,))), org1="linked")
+    miner.campaigns[0].connect_url = "https://x"
+    assert queued(miner) == [] and miner.ranking().skipped["c1"] == "needs an account link"
+    await miner._claim()  # the claim succeeds
+    assert miner.campaigns[0].connect_url == "" and queued(miner) == ["c1"]
+
+
+@pytest.mark.parametrize(
+    ("status", "refused"), [(409, True), (404, True), (403, False), (429, False), (500, False)]
+)
+async def test_4xx_refusal_stops_campaign(tmp_path, status, refused):
+    miner, api = link_miner(tmp_path, camp("c1", rewards=two_rewards("c1", (1,))))
+    api.claim_result = ClaimResult(False, message="no", status=status)
+    await miner._claim()
+    assert (miner.refused == {"c1"}) is refused
+    assert (queued(miner) == []) is refused
+    if refused:
+        assert miner.ranking().skipped["c1"] == "Kick refused its claim"
+    api.claim_result = None
+    await miner._claim()  # a later claim succeeds
+    assert miner.refused == set() and queued(miner) == ["c1"]
+
+
+async def test_mine_unlinked_mines_link_refused_campaign(tmp_path):
+    miner, api = link_miner(tmp_path, sponsor("c1", rewards=two_rewards("c1", (1,))))
+    api.claim_result = ClaimResult(False, "https://x")
+    miner.settings.mine_unlinked = True
+    await miner._claim()
+    assert miner.campaigns[0].connect_url == "https://x"
+    assert queued(miner) == ["c1"] and miner.refused == set()
+
+
+def refused_setup(tmp_path, rewards=None):
+    campaign = camp("c1", rewards=rewards or two_rewards("c1", (1,)))
+    miner, api = link_miner(tmp_path, campaign)
+    api.progress_minutes = {r.id: 1.0 for r in campaign.rewards if r.progress}
+    api.claim_result = ClaimResult(False, message="no", status=409)
+    return miner, api
+
+
+async def test_refused_cleared_by_hand_claim(tmp_path):
+    miner, api = refused_setup(tmp_path)
+    await miner._refresh()
+    await miner._claim()
+    assert miner.refused == {"c1"}
+    await miner._refresh()
+    assert miner.refused == {"c1"}  # the reward still waits
+    api.claimed.add("c1-r1")  # claimed on kick.com
+    await miner._refresh()
+    assert miner.refused == set()
+
+
+async def test_refused_cleared_when_reward_ignored(tmp_path):
+    miner, _ = refused_setup(tmp_path)
+    await miner._refresh()
+    await miner._claim()
+    miner.set_ignored(["name1"])
+    await miner._refresh()
+    assert miner.refused == set()
+
+
+async def test_ignored_waiting_reward_frees_campaign(tmp_path):
+    miner, api = refused_setup(tmp_path)
+    api.claim_result = ClaimResult(False, "https://x")
+    await miner._refresh()
+    await miner._claim()
+    await miner._refresh()
+    assert miner.campaigns[0].connect_url == "https://x"  # the waiting reward keeps it
+    miner.set_ignored(["name1"])
+    await miner._refresh()
+    assert miner.campaigns[0].connect_url == ""
+
+
+async def test_mine_unlinked_off_passes_empty_links(tmp_path, monkeypatch):
+    import src.miner as miner_module
+
+    miner, _ = link_miner(tmp_path, camp("c1"))
+    seen = []
+    real_ranked, real_pick = miner_module.ranked, miner_module.pick_target
+
+    def spy_ranked(*args, **kw):
+        seen.append(("ranked", kw.get("links"), kw.get("refused")))
+        return real_ranked(*args, **kw)
+
+    async def spy_pick(*args, **kw):
+        seen.append(("pick", kw.get("links"), kw.get("refused")))
+        return await real_pick(*args, **kw)
+
+    monkeypatch.setattr(miner_module, "ranked", spy_ranked)
+    monkeypatch.setattr(miner_module, "pick_target", spy_pick)
+    miner.refused.add("zz")
+    miner.queue()
+    await miner._select_and_watch()
+    await miner._stop_watch()
+    assert seen and all(links == {} and set(refused) == {"zz"} for _, links, refused in seen)
+    assert {name for name, *_ in seen} == {"ranked", "pick"}
+    seen.clear()
+    miner.settings.mine_unlinked = True
+    miner.queue()
+    assert seen == [("ranked", None, seen[0][2])]
+
+
+async def test_bare_400_marks_org_unlinked(tmp_path):
+    miner, api = link_miner(
+        tmp_path,
+        sponsor("c1", rewards=two_rewards("c1", (1,))),
+        sponsor(
+            "c2",
+            org="org2",
+            rewards=[
+                Reward("c2-claimed", "Old", "", 60, 1.0, claimed=True),
+                *two_rewards("c2", (1,)),
+            ],
+        ),
+    )
+    api.claim_result = BARE_400
+    await miner._claim()
+    assert miner.settings.link_state == {"org1": "unlinked"}  # org2 has a claimed reward
+    skipped = miner.ranking().skipped
+    assert skipped == {"c1": "needs an account link", "c2": "needs an account link"}
+    miner.campaigns[0].connect_url = ""  # the state alone also skips the sponsor
+    assert miner.ranking().skipped["c1"] == "link your Acme account first"
+
+
+async def test_unlinked_without_pending_claim_becomes_unknown(tmp_path):
+    miner, api = link_miner(
+        tmp_path,
+        sponsor("c1", rewards=two_rewards("c1", (1,))),
+        sponsor("c2", org="org2", rewards=two_rewards("c2", (1,))),
+        sponsor("c3", org="org3", rewards=two_rewards("c3", (1,))),
+        org1="unlinked",
+        org2="unlinked",
+        org3="owner_unlinked",
+    )
+    api.progress_minutes = {"c1-r1": 1.0, "c2-r1": 1.0, "c3-r1": 1.0}
+    api.source[0].status = api.source[2].status = "expired"  # c1 and c3 expired
+    await miner._refresh()
+    assert miner.settings.link_state == {"org2": "unlinked", "org3": "owner_unlinked"}
+
+
+@pytest.mark.parametrize(
+    ("result", "state", "mined"),
+    [
+        (None, "linked", True),
+        (BARE_400, "unlinked", False),
+        (ClaimResult(False, status=500), None, True),
+    ],
+)
+async def test_unknown_sponsor_mined_until_first_claim(tmp_path, result, state, mined):
+    miner, api = link_miner(tmp_path, sponsor("c1", rewards=two_rewards("c1", (1,))))
+    miner.campaigns[0].rewards[0].progress = 0.0  # nothing done yet
+    assert queued(miner) == ["c1"] and miner.settings.link_state == {}
+    miner.campaigns[0].rewards[0].progress = 1.0
+    api.claim_result = result
+    await miner._claim()
+    assert miner.settings.link_state.get("org1") == state
+    assert (queued(miner) == ["c1"]) is mined
+
+
+@pytest.mark.parametrize("stored", ["unlinked", "owner_unlinked"])
+async def test_hand_claim_clears_unlinked(tmp_path, stored):
+    miner, api = link_miner(tmp_path, sponsor("c1", rewards=two_rewards("c1", (1, 2))), org1=stored)
+    api.progress_minutes = {"c1-r1": 1.0, "c1-r2": 1.0}
+    await miner._refresh()  # the first refresh after start never counts as a transition
+    assert miner.settings.link_state == {"org1": stored}
+    api.claimed.add("c1-r1")  # claimed on kick.com, r2 still waits
+    await miner._refresh()
+    assert miner.settings.link_state == {"org1": "linked"}
+
+
+async def test_hand_claim_seen_by_a_progress_poll(tmp_path):
+    miner, api = link_miner(
+        tmp_path, sponsor("c1", rewards=two_rewards("c1", (1, 2))), org1="owner_unlinked"
+    )
+    await miner._refresh()
+    api.claimed.add("c1-r1")
+    await miner.api.progress(miner.campaigns)
+    miner._note_claimed()
+    assert miner.settings.link_state == {"org1": "linked"}
+
+
+async def test_not_linked_stops_running_watch(tmp_path):
+    api = FakeAPI([sponsor("c1")])
+    miner = build(tmp_path, api)
+    async with running(miner):
+        await until(lambda: miner.target is not None)
+        miner.set_link_state("org1", "owner_unlinked")
+        await until(lambda: miner.target is None)
+        assert miner.settings.link_state == {"org1": "owner_unlinked"}
+        miner.set_link_state("org1", None)  # unknown again: mined again
+        await until(lambda: miner.target is not None)
+
+
+async def test_not_linked_stops_watch_during_kick_backoff(tmp_path):
+    api = FakeAPI([sponsor("c1")])
+    miner = build(tmp_path, api)
+    async with running(miner):
+        await until(lambda: miner.target is not None)
+        api.campaigns_error = True
+        await until(lambda: miner.state == "idle" and miner.target is not None)
+        miner.set_link_state("org1", "owner_unlinked")
+        await until(lambda: miner.target is None)
+
+
+async def test_link_save_failure_rolls_back(tmp_path, monkeypatch):
+    miner, api = link_miner(tmp_path, sponsor("c1", rewards=two_rewards("c1", (1,))))
+    api.claim_result = BARE_400
+    real_save = miner.settings.save
+
+    def failing(path):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(miner.settings, "save", failing)
+    await miner._claim()  # logs by type, does not raise
+    assert miner.settings.link_state == {}
+    with pytest.raises(OSError):
+        miner.set_link_state("org1", "owner_unlinked")
+    assert miner.settings.link_state == {}
+    monkeypatch.setattr(miner.settings, "save", real_save)
+    await miner._claim()  # the next claim answer derives it again
+    assert miner.settings.link_state == {"org1": "unlinked"}
+
+
+async def test_link_state_from_progress(tmp_path):
+    miner, api = link_miner(
+        tmp_path,
+        sponsor("c1", status="expired", rewards=two_rewards("c1", (1,))),
+        sponsor("c2", org="org2", rewards=two_rewards("c2", (1,))),
+        sponsor("c3", org="org3", rewards=two_rewards("c3", (1,))),
+        org3="unlinked",
+    )
+    api.claimed.add("c1-r1")  # org1 claimed before, the campaign has expired
+    api.progress_minutes = {"c3-r1": 1.0}
+    await miner._refresh()  # before the first claim pass
+    assert miner.settings.link_state == {"org3": "unlinked", "org1": "linked"}
+
+
+@pytest.mark.parametrize(
+    "result", [BARE_400, ClaimResult(False, "https://l"), ClaimResult(False, status=409)]
+)
+async def test_expired_400_keeps_state(tmp_path, result):
+    miner, calls, _ = expired_miner(tmp_path, result)
+    miner.campaigns[0].organization_id = "org1"
+    await miner._claim()
+    assert calls and miner.settings.link_state == {} and miner.refused == set()
+
+
+async def test_new_campaign_of_claimed_org_is_mined(tmp_path):
+    miner, _ = link_miner(tmp_path, sponsor("c2"), org1="linked")
+    assert queued(miner) == ["c2"]
+
+
+async def test_unlinked_only_still_fills_daily(tmp_path):
+    miner, api = daily_miner(tmp_path)
+    api.source = [sponsor("c1")]
+    miner.settings.link_state["org1"] = "owner_unlinked"
+    async with running(miner):
+        await until(lambda: idle_slug(miner) == "cat1")
+        assert miner.target is None
+
+
+async def test_not_mining_line_once_per_start(tmp_path, caplog):
+    miner, _ = link_miner(tmp_path, sponsor("c1"), org1="owner_unlinked")
+    with caplog.at_level("INFO", logger="src.miner"):
+        await miner._select_and_watch()
+        await miner._select_and_watch()
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Not mining")]
+    assert lines == ["Not mining c1: link your Acme account first"]
+
+
+def test_mining_route_rollback_covers_new_fields(tmp_path):
+    miner = build(tmp_path, FakeAPI([camp("c1")]))
+
+    def broken(path):
+        raise OSError("disk full")
+
+    miner.settings.save = broken
+    with pytest.raises(OSError):
+        miner.set_mining([{"id": 7, "name": "G"}], "skip", "ending_soonest", True)
+    s = miner.settings
+    assert (s.game_order, s.unlisted, s.mining_order, s.mine_unlinked) == (
+        [],
+        "mine",
+        "priority",
+        False,
+    )
+
+
+async def test_set_mining_stores_new_fields_and_reselects(tmp_path):
+    miner = build(tmp_path, FakeAPI([camp("c1")]))
+    miner._reselect = False
+    miner.set_mining([], "mine", "ending_soonest", True)
+    saved = Settings.load(tmp_path / "settings.json")
+    assert (saved.mining_order, saved.mine_unlinked) == ("ending_soonest", True)
+    assert miner._reselect is True
+
+
+def test_also_counts_uses_same_order(tmp_path, monkeypatch):
+    import src.miner as miner_module
+
+    miner = build(tmp_path, FakeAPI([]))
+    miner.campaigns = [camp("c1"), camp("c2")]
+    miner.settings.mining_order = "ending_soonest"
+    seen = []
+    real = miner_module.eligible
+
+    def spy(*args, **kw):
+        seen.append(kw.get("order"))
+        return real(*args, **kw)
+
+    monkeypatch.setattr(miner_module, "eligible", spy)
+    c1 = miner.campaigns[0]
+    miner._also_counts(Target(c1, c1.rewards[0], ChannelInfo("a", 1, 2, True, [7])))
+    miner.ranking()
+    assert seen == ["ending_soonest"]
+    spy_ranked = []
+    real_ranked = miner_module.ranked
+    monkeypatch.setattr(
+        miner_module,
+        "ranked",
+        lambda *a, **kw: spy_ranked.append(kw["order"]) or real_ranked(*a, **kw),
+    )
+    miner.queue()
+    assert spy_ranked == ["ending_soonest"]
+
+
+async def test_bare_400_keeps_the_owners_linked_choice(tmp_path):
+    miner, api = link_miner(
+        tmp_path,
+        sponsor("x", rewards=two_rewards("x", (1,))),
+        sponsor("y", rewards=two_rewards("y", ())),
+        org1="linked",
+    )
+    api.claim_result = BARE_400
+    await miner._claim()
+    assert miner.settings.link_state == {"org1": "linked"}
+    assert miner.ranking().skipped == {"x": "needs an account link"}
+    assert queued(miner) == ["y"]
+
+
+async def test_new_link_refusal_reselects_at_once(tmp_path):
+    miner, api = link_miner(tmp_path, camp("c1", rewards=two_rewards("c1", (1,))))
+    api.claim_result = ClaimResult(False, "https://x", status=409)
+    assert not miner._reselect
+    await miner._claim()
+    assert miner.campaigns[0].connect_url == "https://x" and miner._reselect
+
+
+def points_miner(tmp_path, **values):
+    """A miner idle-watching "x" with a frozen clock; `values` are the balances Kick answers."""
+    api = FakeAPI([camp("c1")], {"a": offline("a"), "x": live("x")})
+    api.followed_slugs = set()
+    api.points_values = values
+    miner = build(tmp_path, api)
+    frozen_clock(miner)
+    miner.idle_channel = live("x")
+    return miner, api
+
+
+async def test_points_one_request_per_refresh(tmp_path):
+    miner, api = points_miner(tmp_path, x=100)
+    await miner._refresh()
+    assert api.points_calls == ["x"]
+    assert miner.points["x"]["balance"] == 100
+    miner.idle_channel = None  # nothing watched: no request
+    await miner._refresh()
+    assert api.points_calls == ["x"]
+
+
+async def test_points_logged_every_30_min(tmp_path, caplog):
+    miner, api = points_miner(tmp_path, x=100)
+    with caplog.at_level("INFO", logger="src.miner"):
+        await miner._refresh()
+        miner.clock[0], api.points_values["x"] = 60, 110
+        await miner._refresh()
+        miner.clock[0], api.points_values["x"] = 1801, 150
+        await miner._refresh()
+    lines = [r.getMessage() for r in caplog.records if "Channel points" in r.getMessage()]
+    assert lines == [
+        "Channel points on x: 100 (+0 this watch)",
+        "Channel points on x: 150 (+50 this watch)",
+    ]
+
+
+@pytest.mark.parametrize("reply", [AuthError(401), KickError(500), KickError(0), None])
+async def test_points_401_is_optional(tmp_path, caplog, reply):
+    miner, api = points_miner(tmp_path)
+    if reply is None:
+        api.points_values["x"] = None  # an unknown reply shape
+    else:
+        api.points_errors["x"] = reply
+    with caplog.at_level("INFO", logger="src.miner"):
+        for _ in range(3):
+            await miner._refresh()
+        miner.clock[0] = 10
+        await miner._refresh()  # reads are stopped
+        assert api.points_calls == ["x", "x", "x"]
+        miner.clock[0] = 3601
+        await miner._refresh()
+    assert api.points_calls == ["x", "x", "x", "x"]
+    assert miner.sessions.present and miner.login.calls == 0 and miner.failed == {}
+    stops = [
+        r.getMessage() for r in caplog.records if "Channel points reads stopped" in r.getMessage()
+    ]
+    assert stops == ["Channel points reads stopped for 60 minutes after 3 failed reads"]
+    assert miner.points == {}
+
+
+@pytest.mark.parametrize("status", [403, 429])
+async def test_points_refused_cools_down(tmp_path, status):
+    miner, api = points_miner(tmp_path)
+    api.points_errors["x"] = KickError(status)
+    await miner._refresh()
+    assert "points:x" in miner.failed and miner.cooldowns() == []
+    miner.clock[0] = 300
+    await miner._refresh()
+    assert api.points_calls == ["x"]  # cooled
+    miner.clock[0] = 601
+    await miner._refresh()
+    assert api.points_calls == ["x", "x"]
+
+
+async def test_points_states(tmp_path):
+    miner, api = points_miner(tmp_path, x=100, y=100)
+
+    async def read(slug, value, at):
+        miner.idle_channel, miner.clock[0], api.points_values[slug] = live(slug), at, value
+        await miner._refresh()
+        return miner.points[slug]["state"]
+
+    assert await read("x", 100, 0) == "unknown"
+    assert await read("x", 110, 300) == "earning"
+    assert await read("y", 100, 400) == "unknown"
+    assert await read("y", 100, 1000) == "unknown"  # only 600 s flat
+    assert await read("y", 100, 1301) == "flat"  # 901 s flat
+    assert await read("y", 120, 1500) == "earning"
+    # back on x: a new watch starts from the new balance, the earning mark stays
+    assert await read("x", 500, 1600) == "earning"
+    assert miner.points["x"]["start"] == 500 and miner.points["x"]["since"] == 1600
+
+
+async def test_points_signal_orders_unranked_only(tmp_path):
+    miner, api = points_miner(tmp_path)
+    miner.followed = {"a", "b", "c", "d"}
+    miner.settings.idle_channels = ["y", "z"]
+    miner.points = {
+        "a": {"balance": 1, "start": 1, "since": 0, "state": "flat"},
+        "b": {"balance": 9, "start": 1, "since": 0, "state": "earning"},
+        "z": {"balance": 9, "start": 1, "since": 0, "state": "earning"},
+        "y": {"balance": 1, "start": 1, "since": 0, "state": "flat"},
+    }
+    ranked, unranked = miner._idle_order(None)
+    assert ranked == ["y", "z"]  # the owner's order stays
+    assert unranked == ["b", "c", "d", "a"]  # earning, unknown, flat; flat is never left out
+
+
+async def fallback_on(miner, slug="fb"):
+    """A running daily fallback on `slug` without the miner loop: the stall clock only needs it."""
+    miner._idle_daily = True
+    miner.idle_channel = live(slug)
+    miner._watch_task = asyncio.create_task(asyncio.sleep(3600))
+
+
+@pytest.mark.parametrize("every", [9, 5])
+async def test_case_stall_clock_survives_failed_reads(tmp_path, every):
+    miner, api = daily_miner(tmp_path)
+    frozen_clock(miner)
+    await fallback_on(miner)
+    for i in range(1, 13):  # a read every 300 s, one in `every` fails
+        miner.clock[0] = 300.0 * i
+        api.challenge_error = KickError(500) if i % every == 0 else None
+        await miner._open_cases()
+    assert "case:fb" in miner.failed
+    await miner._stop_watch()
+
+
+async def test_case_stall_clock_restarts_after_a_watch_gap(tmp_path):
+    miner, api = daily_miner(tmp_path)
+    frozen_clock(miner)
+    await fallback_on(miner)
+    for at in (300, 1500):
+        miner.clock[0] = at
+        await miner._open_cases()
+    await miner._stop_watch()
+    await fallback_on(miner)  # the same channel again, straight away
+    miner.clock[0] = 3000
+    await miner._open_cases()
+    assert "case:fb" not in miner.failed
+    await miner._stop_watch()
+
+
+async def test_a_case_that_rises_faster_than_the_clock_is_not_a_watch_case(tmp_path):
+    for rise, counted in ((30, False), (5, True)):
+        miner, api = daily_miner(tmp_path)
+        frozen_clock(miner)
+        await fallback_on(miner)
+        api.challenge_items = [case(progress=10)]
+        await miner._open_cases()
+        miner.clock[0] = 300  # 5 minutes later
+        api.challenge_items = [case(progress=10 + rise)]
+        await miner._open_cases()
+        assert [r["counted"] for r in miner.case_rows()] == [counted], rise
+        await miner._stop_watch()
+
+
+async def test_a_case_that_kick_updates_in_batches_still_counts(tmp_path):
+    # Reads every 5 min, Kick adds 30 at once after 30 min: the rise is measured against the
+    # case's own last change, not against the last read.
+    miner, api = daily_miner(tmp_path)
+    frozen_clock(miner)
+    await fallback_on(miner)
+    for at in range(0, 1800, 300):
+        miner.clock[0] = at
+        api.challenge_items = [case(progress=10)]
+        await miner._open_cases()
+    miner.clock[0] = 1800
+    api.challenge_items = [case(progress=40)]
+    await miner._open_cases()
+    assert [r["counted"] for r in miner.case_rows()] == [True]
+    await miner._stop_watch()
+
+
+async def test_case_cadence_is_logged_info_twice_a_day_then_debug(tmp_path, caplog):
+    miner, api = daily_miner(tmp_path)
+    frozen_clock(miner)
+    day = [NOW]
+    miner.now = lambda: day[0]
+    readings = [(0, 10), (600, 20), (1500, 30), (1800, 40), (2000, 50), (2100, 50)]
+    with caplog.at_level("DEBUG", logger="src.miner"):
+        for at, progress in readings[:4]:
+            miner.clock[0] = at
+            api.challenge_items = [daily(progress=progress)]
+            await miner._open_cases()
+        day[0] = NOW + timedelta(days=1)  # a new UTC day logs its first two changes at INFO again
+        for at, progress in readings[4:]:
+            miner.clock[0] = at
+            api.challenge_items = [daily(progress=progress)]
+            await miner._open_cases()
+    lines = [
+        (r.levelname, r.getMessage())
+        for r in caplog.records
+        if "progress" in r.getMessage() and " -> " in r.getMessage()
+    ]
+    assert lines == [
+        ("INFO", "Watch 60 minutes progress 10 -> 20 after 600 s"),
+        ("INFO", "Watch 60 minutes progress 20 -> 30 after 900 s"),
+        ("DEBUG", "Watch 60 minutes progress 30 -> 40 after 300 s"),
+        ("INFO", "Watch 60 minutes progress 40 -> 50 after 200 s"),
+    ]
+
+
+async def test_case_rows_count_a_daily_case_that_reached_its_threshold(tmp_path):
+    miner, api = daily_miner(tmp_path)
+    api.challenge_items = [daily(progress=60)]
+    await miner._open_cases()
+    assert [r["counted"] for r in miner.case_rows()] == [True]
+
+
+async def test_points_baseline_follows_a_redemption(tmp_path):
+    miner, api = points_miner(tmp_path, x=1000)
+    for step, value in enumerate([1000, 1000, 500, 510, 520, 530]):
+        miner.clock[0], api.points_values["x"] = step * 300, value
+        await miner._refresh()
+    assert miner.points["x"]["state"] == "earning" and miner.points["x"]["start"] == 500
+
+
+async def test_a_points_drop_alone_is_not_earning(tmp_path):
+    miner, api = points_miner(tmp_path, x=1000)
+    await miner._refresh()
+    miner.clock[0], api.points_values["x"] = 300, 500
+    await miner._refresh()
+    assert miner.points["x"]["state"] == "unknown"
+
+
+async def test_idle_deep_watch_offline_finds_a_live_channel_in_the_same_pass(tmp_path):
+    ranked = [f"r{i:02}" for i in range(25)]
+    miner, api = ranked_miner(tmp_path, ranked, liv=["r12", "r20"])
+    await prime(miner)
+    await miner._start_watch(live("r12"), "websocket")
+    api.channels["r12"] = offline("r12")
+    miner._idle_cursor = {"r": 12, "u": 0}  # the window sits on r17..r20
+    asked(api, miner)
+    assert (await miner._idle_pick()).slug == "r20"
+    assert len(asked(api, miner)) <= 10
+    await miner._stop_watch()
+
+
+async def test_idle_deepest_watch_offline_is_replaced_within_the_rotation(tmp_path):
+    ranked = [f"r{i:02}" for i in range(40)]
+    miner, api = ranked_miner(tmp_path, ranked, liv=["r30", "r35"])
+    await prime(miner)
+    await miner._start_watch(live("r30"), "websocket")
+    api.channels["r30"] = offline("r30")
+    asked(api, miner)
+    found = None
+    for _ in range(12):
+        found = await miner._idle_pick()
+        assert len(asked(api, miner)) <= 10
+        if found:
+            break
+    assert found is not None and found.slug == "r35"
+    await miner._stop_watch()
+
+
+async def test_idle_live_watch_still_moves_up_to_a_live_channel_above(tmp_path):
+    ranked = [f"r{i:02}" for i in range(25)]
+    miner, api = ranked_miner(tmp_path, ranked, liv=["r03", "r12"])
+    await prime(miner)
+    await miner._start_watch(live("r12"), "websocket")
+    asked(api, miner)
+    assert (await miner._idle_pick()).slug == "r03"
+    assert len(asked(api, miner)) <= 10
+    await miner._stop_watch()

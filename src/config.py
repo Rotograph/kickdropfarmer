@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from src.discord import EVENTS, valid_url
+from src.discord import EVENTS, valid_mention, valid_url
 
 
 DATA_DIR = Path(os.environ.get("KDM_DATA_DIR", "data"))
@@ -36,8 +36,10 @@ MAX_GAME_ID = 2**53 - 1  # a JSON number the dashboard keeps exact
 MAX_PAUSE = timedelta(days=7)
 MAX_GAME_NAME = 100
 MAX_LISTED = 200  # blocked channels and ignored rewards
-MAX_IDLE = 20  # idle watch channels
+MAX_IDLE = 50  # ranked idle watch channels
 MAX_REWARD_NAME = 100
+MAX_LINKS = 200  # link_state entries
+LINK_STATES = ("linked", "unlinked", "owner_unlinked")
 SLUG = re.compile(r"[a-z0-9_-]{1,50}")
 
 
@@ -77,6 +79,15 @@ def parse_channel(text: str) -> str | None:
     return _clean_slug(parts[0])
 
 
+def put_link_state(states: dict[str, str], key: str, value: str) -> None:
+    """Set a link state; a new key past MAX_LINKS evicts the oldest entry (insertion order)."""
+    is_new = key not in states
+    states[key] = value
+    if is_new and len(states) > MAX_LINKS:
+        del states[next(iter(states))]
+        log.warning("link_state is full, dropping the oldest entry")
+
+
 def _clean_reward(item) -> str | None:
     name = item.strip() if isinstance(item, str) else ""
     return name if 0 < len(name) <= MAX_REWARD_NAME else None
@@ -94,6 +105,9 @@ class Settings:
         default="", repr=False
     )  # a secret: never log it, snapshot it or export it
     discord_events: dict = field(default_factory=lambda: dict(EVENTS))
+    discord_mention: str = (
+        ""  # a user id, or & and a role id; pinged for signed_out, needs_link, at_risk
+    )
 
     blocked_channels: list[str] = field(default_factory=list)  # lowercased Kick slugs
     ignored_rewards: list[str] = field(default_factory=list)  # reward names, matched ignoring case
@@ -102,6 +116,10 @@ class Settings:
     session_check: bool = True  # renew the profile's session from the stored one once a day
     idle_watch: bool = True  # with nothing to mine, watch a live channel from idle_channels
     idle_channels: list[str] = field(default_factory=list)  # lowercased Kick slugs, in order
+    # link_key (organization id or "campaign:<id>") -> linked, unlinked or owner_unlinked; absent = unknown
+    link_state: dict[str, str] = field(default_factory=dict)
+    mine_unlinked: bool = False  # also mine sponsors known to be unlinked
+    mining_order: str = "priority"  # "priority" or "ending_soonest"
 
     def __post_init__(self):  # noqa: C901
         # Hand-edited or older files: keep what is usable instead of refusing to start.
@@ -118,6 +136,9 @@ class Settings:
         if not isinstance(self.idle_watch, bool):
             log.warning("Ignoring invalid idle_watch in settings.json")
             self.idle_watch = False
+        if not isinstance(self.mine_unlinked, bool):
+            log.warning("Ignoring invalid mine_unlinked in settings.json")
+            self.mine_unlinked = False  # fail closed: a damaged value must not mine unlinked
         for name in ("disabled_campaigns", "preferred_campaigns"):
             value = getattr(self, name)
             if not isinstance(value, list):
@@ -133,10 +154,14 @@ class Settings:
             log.warning("Ignoring invalid unlisted in settings.json")
             mode = "mine"
         self.unlisted = mode
-        if self.discord_url:
-            self.discord_url = valid_url(self.discord_url) or ""
-            if not self.discord_url:
-                log.warning("Ignoring invalid discord_url in settings.json")  # the value stays out
+        if self.mining_order not in ("priority", "ending_soonest"):
+            log.warning("Ignoring invalid mining_order in settings.json")
+            self.mining_order = "priority"
+        for name, valid in (("discord_url", valid_url), ("discord_mention", valid_mention)):
+            value = getattr(self, name)
+            setattr(self, name, (valid(value) if value else "") or "")
+            if value and not getattr(self, name):  # the value stays out of the log
+                log.warning("Ignoring invalid %s in settings.json", name)
         stored = self.discord_events if isinstance(self.discord_events, dict) else {}
         self.discord_events = {
             k: stored[k] if isinstance(stored.get(k), bool) else default
@@ -153,6 +178,20 @@ class Settings:
             self.idle_channels, "idle_channels", _clean_slug, MAX_IDLE
         )
         self.channel_overrides = self._clean_overrides(self.channel_overrides)
+        self.link_state = self._clean_links(self.link_state)
+
+    @staticmethod
+    def _clean_links(raw) -> dict[str, str]:
+        items: dict[str, str] = {}
+        raw = raw if isinstance(raw, dict) else {}
+        valid = 0
+        for key, value in raw.items():
+            if isinstance(key, str) and 0 < len(key) <= 100 and value in LINK_STATES:
+                put_link_state(items, key, value)
+                valid += 1
+        if valid < len(raw):
+            log.warning("Ignoring invalid link_state entries in settings.json")
+        return items
 
     @staticmethod
     def _clean_overrides(raw) -> dict[str, str]:

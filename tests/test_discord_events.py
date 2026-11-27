@@ -183,6 +183,18 @@ async def test_wont_finish_skips_an_ignored_long_reward(tmp_path):
     assert contents(miner) == []
 
 
+@pytest.mark.parametrize("unlisted,sent", [("skip", False), ("mine", True)])
+async def test_wont_finish_skips_a_game_outside_the_priority_list(tmp_path, unlisted, sent):
+    slow = camp("c1", ends_in_h=1, rewards=[Reward("r", "R", "", 600)])
+    miner = wired(tmp_path, FakeAPI([slow]), wont_finish=True)
+    miner.settings.game_order = [{"id": 1, "name": "Other"}]
+    miner.settings.unlisted = unlisted
+    async with running(miner):
+        await until(lambda: miner.campaigns)
+        await asyncio.sleep(0.3)
+    assert len(contents(miner)) == sent
+
+
 @pytest.mark.parametrize("extra,sent", [(5, False), (6, True)])
 async def test_wont_finish_allows_five_minutes_of_grace(tmp_path, extra, sent):
     tight = camp("c1", ends_in_h=1, rewards=[Reward("r", "R", "", 60 + extra)])
@@ -215,7 +227,7 @@ async def test_new_campaign_default_off(tmp_path):
     assert contents(miner) == []
 
 
-async def test_403_sends_signed_out_once(tmp_path):
+async def test_403_sends_kick_trouble_once(tmp_path):
     api = FakeAPI([camp("c1")])
     miner = wired(tmp_path, api)
 
@@ -226,6 +238,25 @@ async def test_403_sends_signed_out_once(tmp_path):
     async with running(miner):
         await settle(miner, 1, extra=0.3)
     assert len(contents(miner)) == 1
+
+
+async def test_a_403_in_the_pick_after_good_refreshes_is_one_message_per_outage(tmp_path):
+    miner = wired(tmp_path, FakeAPI([camp("c1")]))
+    outcomes = [True, True, True, False, True]  # True: the pick is refused; False: a good pass
+    passes = []
+
+    async def pick():
+        passes.append(1)
+        if len(passes) > len(outcomes):
+            await asyncio.sleep(30)
+        if outcomes[len(passes) - 1]:
+            raise KickError(403)
+
+    miner._select_and_watch = pick
+    async with running(miner):
+        await until(lambda: len(passes) > len(outcomes))
+        await asyncio.sleep(0.1)
+    assert len(contents(miner)) == 2  # the good pass in between ended the first outage
 
 
 async def test_run_owns_the_sender_and_cancels_it(tmp_path):
@@ -298,7 +329,7 @@ async def test_signed_out_not_sent_when_a_token_was_pasted_during_the_renewal(tm
 
 
 async def test_watching_event_once_per_stream(tmp_path):
-    channel = ChannelInfo("a", 1, 2, True, [7], "A*", "Title", 10, "https://stream.kick.com/t.jpg")
+    channel = ChannelInfo("a", 1, 2, True, [7], "A*", "Title", 10)
     api = FakeAPI([camp("c1")], channels={"a": channel})
     miner = wired(tmp_path, api, watching=True)
     async with running(miner):
@@ -371,10 +402,11 @@ async def test_opened_case_sends_a_claimed_message(tmp_path):
     miner = wired(tmp_path, api)
     miner.refresh_every = 60
     async with running(miner):
-        await settle(miner, 2)
+        await settle(miner, 1)
     fields = [
-        {f["name"]: f["value"] for f in b["embeds"][0]["fields"]}
+        {f["name"]: f["value"] for f in e["fields"]}
         for _, b in miner.discord.session.posts
+        for e in b["embeds"]
     ]
     assert {f["Case"] for f in fields} == {"Daily Reward", "Sunset Reward Case"}
     assert {f["Rarity"] for f in fields} == {"rare"}
@@ -391,9 +423,8 @@ async def test_opened_case_message_shows_the_card_and_details(tmp_path):
     miner = wired(tmp_path, api)
     miner.refresh_every = 60
     async with running(miner):
-        await settle(miner, 2)
-    for _, body in miner.discord.session.posts:
-        embed = body["embeds"][0]
+        await settle(miner, 1)
+    for embed in [e for _, body in miner.discord.session.posts for e in body["embeds"]]:
         fields = {f["name"]: f["value"] for f in embed["fields"]}
         assert fields["Rarity"] == r"\*rare\*"  # Kick text stays escaped
         assert fields["Watch time bonus"] == "+30 min" and "Reward" not in fields

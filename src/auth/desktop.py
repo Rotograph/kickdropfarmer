@@ -487,7 +487,10 @@ class ProfileChromium:
             **(self.isolation.options if self.isolation else {}),
         )
         try:
-            output, _ = await asyncio.wait_for(process.communicate(), 5)
+            try:
+                output, _ = await asyncio.wait_for(process.communicate(), 5)
+            except TimeoutError:
+                raise SessionError("BROWSER_CLOSE") from None
             if process.returncode != 0:
                 raise SessionError("BROWSER_CLOSE")
             return output

@@ -52,8 +52,26 @@ class DashboardOrigin:
                 "credentials, a path, query, or fragment"
             ) from None
 
+    def _is_public(self, connection: HTTPConnection) -> bool:
+        """The Host is the configured public host and port."""
+        if self.public_origin is None:
+            return False
+        scheme = urlsplit(self.public_origin).scheme
+        public = self._host_port(urlsplit(self.public_origin).netloc, scheme)
+        return (
+            public is not None
+            and self._host_port(connection.headers.get("host", ""), scheme) == public
+        )
+
+    def _by_public_origin(self, connection: HTTPConnection) -> bool:
+        # A proxy may keep the IP Host; then only its Origin names the public address.
+        return self._is_public(connection) or (
+            self.public_origin is not None
+            and connection.headers.get("origin") == self.public_origin
+        )
+
     def expected(self, connection: HTTPConnection) -> str:
-        if self.public_origin is not None:
+        if self.public_origin is not None and self._by_public_origin(connection):
             return self.public_origin
         scheme = "https" if connection.scope["scheme"] in ("https", "wss") else "http"
         return f"{scheme}://{connection.headers.get('host', '')}"
@@ -71,18 +89,13 @@ class DashboardOrigin:
         # Under DNS rebinding the Host header is attacker-chosen; only IP literals,
         # localhost and the configured public host cannot be rebound to a foreign name.
         host = connection.headers.get("host", "")
-        if self.public_origin is not None:
-            scheme = urlsplit(self.public_origin).scheme
-            public = self._host_port(urlsplit(self.public_origin).netloc, scheme)
-            if public is not None and self._host_port(host, scheme) == public:
-                return True
-        return bool(
+        return self._is_public(connection) or bool(
             re.fullmatch(
                 r"(?:localhost|[0-9.]+|\[[0-9a-fA-F:.]+\])(?::[0-9]+)?", host, re.IGNORECASE
             )
         )
 
     def secure_cookie(self, connection: HTTPConnection) -> bool:
-        if self.public_origin is not None:
+        if self.public_origin is not None and self._by_public_origin(connection):
             return self.public_origin.startswith("https://")
         return connection.scope["scheme"] in ("https", "wss")

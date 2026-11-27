@@ -2,7 +2,10 @@ import asyncio
 import json
 import logging
 import re
+import socket
+import threading
 import time
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -12,8 +15,8 @@ from starlette.websockets import WebSocketDisconnect
 
 from src.kick.http import AuthError, KickError
 from src.kick.models import Campaign, ChannelInfo, LiveChannel, Reward
-from src.selection import Target
-from src.web.app import create_app
+from src.selection import AtRisk, Ranking, Target
+from src.web.app import MAX_VIEWERS, create_app
 from src.web.auth import WebAuth
 from src.web.state import LogBuffer, snapshot
 
@@ -45,6 +48,8 @@ def test_state_shape(client):
         "claims_count",
         "claims_latest",
         "campaigns",
+        "cases",
+        "points",
         "channels",
         "channels_at",
         "channel_mode",
@@ -56,6 +61,15 @@ def test_state_shape(client):
         "session",
         "logs",
     }
+
+
+def test_state_lists_the_open_cases_and_the_daily_case(fake_miner, fake_login):
+    row = {"name": "Sunset", "status": "in_progress", "recurrence": "daily", "progress": 5}
+    fake_miner.rows, fake_miner.daily_left, fake_miner.daily_case = [row], 25, "Sunset"
+    state = snapshot(fake_miner, fake_login, LogBuffer())
+    assert state["cases"] == [row] and state["miner"]["daily_case"] == "Sunset"
+    fake_miner.daily_left = None
+    assert snapshot(fake_miner, fake_login, LogBuffer())["miner"]["daily_case"] == ""
 
 
 def test_state_never_contains_token(client, fake_miner):
@@ -132,6 +146,104 @@ def test_vnc_refused_without_sign_in(client):
         client.websocket_connect("/api/session/vnc", headers=H),
     ):
         pass
+
+
+@pytest.fixture
+def vnc(client_with_password, fake_login, web_auth):
+    """A signed-in dashboard with a fake noVNC desktop that greets each viewer and goes quiet."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen()
+    held = []
+
+    def serve():
+        while True:
+            try:
+                connection, _ = server.accept()
+            except OSError:
+                return
+            held.append(connection)
+            connection.sendall(b"RFB 003.008\n")
+
+    threading.Thread(target=serve, daemon=True).start()
+    fake_login.state, fake_login.attempt = "sign_in", 1
+    fake_login.desktop = type("Desktop", (), {"port": server.getsockname()[1]})()
+    client = client_with_password
+    assert (
+        client.post("/api/auth/login", json={"password": "test password only"}).status_code == 200
+    )
+    cookie = f"{WebAuth.COOKIE}={client.cookies.get(WebAuth.COOKIE)}"
+    yield client, {"Host": "localhost", "Origin": "http://localhost", "Cookie": cookie}
+    server.close()
+    for connection in held:
+        connection.close()
+
+
+def closed_within(ws, seconds):
+    """True when the server closes the viewer with 1008 inside `seconds`."""
+    start = time.monotonic()
+    with pytest.raises(WebSocketDisconnect) as error:
+        while True:
+            ws.receive_bytes()
+    return error.value.code == 1008 and time.monotonic() - start < seconds
+
+
+def leave(ws):
+    """Disconnect and wait for the bridge's closing frame, its last step. The test client
+    cancels the app task right after its own disconnect, which races the bridge's cleanup."""
+    ws.close()
+    with pytest.raises(WebSocketDisconnect):
+        while True:
+            ws.receive_bytes()
+
+
+def test_vnc_origin_check(vnc):
+    client, headers = vnc
+    with client.websocket_connect("/api/session/vnc", headers=headers) as ws:
+        assert ws.receive_bytes() == b"RFB 003.008\n"
+        leave(ws)
+    with (
+        pytest.raises(WebSocketDisconnect) as error,
+        client.websocket_connect(
+            "/api/session/vnc", headers={**headers, "Origin": "http://evil.test"}
+        ),
+    ):
+        pass
+    assert error.value.code == 1008
+
+
+def test_vnc_closes_when_dashboard_sessions_are_revoked(vnc, web_auth):
+    client, headers = vnc
+    with client.websocket_connect("/api/session/vnc", headers=headers) as ws:
+        assert ws.receive_bytes() == b"RFB 003.008\n"  # open before the revoke
+        web_auth.save(web_auth.password_hash, {})
+        assert closed_within(ws, 1)
+
+
+def test_vnc_closes_when_the_sign_in_attempt_changes(vnc, fake_login):
+    client, headers = vnc
+    with client.websocket_connect("/api/session/vnc", headers=headers) as ws:
+        assert ws.receive_bytes() == b"RFB 003.008\n"  # open before the change
+        fake_login.attempt = 2
+        assert closed_within(ws, 1)
+
+
+def test_vnc_viewer_limit(vnc):
+    client, headers = vnc
+    with ExitStack() as stack:
+        open_viewers = []
+        for _ in range(MAX_VIEWERS):  # the last allowed viewer still connects
+            ws = stack.enter_context(client.websocket_connect("/api/session/vnc", headers=headers))
+            assert ws.receive_bytes() == b"RFB 003.008\n"
+            open_viewers.append(ws)
+        with (
+            pytest.raises(WebSocketDisconnect) as error,
+            client.websocket_connect("/api/session/vnc", headers=headers),
+        ):
+            pass
+        assert error.value.code == 1008
+        for ws in open_viewers:
+            leave(ws)
 
 
 async def test_change_pushes_state_debounced(
@@ -364,9 +476,11 @@ def test_mining_settings_saved(client, fake_miner):
     body = {
         "game_order": [{"id": 5, "name": "Rust"}, {"id": 2, "name": "Apex"}],
         "unlisted": "skip",
+        "order": "priority",
+        "mine_unlinked": False,
     }
     assert client.post("/api/settings/mining", json=body, headers=H).status_code == 200
-    assert fake_miner.calls == [("set_mining", body["game_order"], "skip")]
+    assert fake_miner.calls == [("set_mining", body["game_order"], "skip", "priority", False)]
 
 
 @pytest.mark.parametrize(
@@ -389,7 +503,7 @@ def test_mining_settings_rejects_bad_body(client, fake_miner, body):
 
 
 def test_mining_settings_needs_request_header(client):
-    body = {"game_order": [], "unlisted": "mine"}
+    body = {"game_order": [], "unlisted": "mine", "order": "priority", "mine_unlinked": False}
     assert (
         client.post("/api/settings/mining", json=body, headers={"X-KDM-Request": ""}).status_code
         == 403
@@ -405,7 +519,7 @@ def test_mining_settings_needs_request_header(client):
 
 
 def test_mining_settings_need_password_session(client_with_password):
-    body = {"game_order": [], "unlisted": "mine"}
+    body = {"game_order": [], "unlisted": "mine", "order": "priority", "mine_unlinked": False}
     assert (
         client_with_password.post("/api/settings/mining", json=body, headers=H).status_code == 401
     )
@@ -546,14 +660,24 @@ def test_snapshot_has_blocked_and_ignored(fake_miner, fake_login):
 
 @pytest.mark.parametrize("game_id", [-1, 2**53, 2**80])
 def test_mining_settings_rejects_game_ids_outside_the_exact_range(client, fake_miner, game_id):
-    body = {"game_order": [{"id": game_id, "name": "A"}], "unlisted": "mine"}
+    body = {
+        "game_order": [{"id": game_id, "name": "A"}],
+        "unlisted": "mine",
+        "order": "priority",
+        "mine_unlinked": False,
+    }
     response = client.post("/api/settings/mining", json=body, headers=H)
     assert response.status_code == 422 and fake_miner.calls == []
 
 
 @pytest.mark.parametrize("game_id", [0, 2**53 - 1])
 def test_mining_settings_accepts_the_range_ends(client, fake_miner, game_id):
-    body = {"game_order": [{"id": game_id, "name": "A"}], "unlisted": "mine"}
+    body = {
+        "game_order": [{"id": game_id, "name": "A"}],
+        "unlisted": "mine",
+        "order": "priority",
+        "mine_unlinked": False,
+    }
     assert client.post("/api/settings/mining", json=body, headers=H).status_code == 200
 
 
@@ -637,11 +761,24 @@ def test_snapshot_without_target_has_empty_channel_keys(fake_miner, fake_login):
     assert data["last_claim"] is None and data["version"]
 
 
+def test_snapshot_queue_rows_carry_the_deadline_flags(fake_miner, fake_login):
+    reward = Reward("r1", "Skin", "img", 120)
+    rows = [
+        Campaign(cid, cid, "active", None, None, 1, "Game", "", [reward], ["s"])
+        for cid in ("a", "b", "c")
+    ]
+    risk = {"b": AtRisk("Skin", "a"), "c": AtRisk(None, None)}
+    fake_miner.ranking = lambda: Ranking(rows, frozenset({"a"}), risk, frozenset(), {})
+    queue = snapshot(fake_miner, fake_login, LogBuffer())["queue"]
+    flags = [(q["urgent"], q["at_risk"], q["reach"]) for q in queue]
+    assert flags == [(True, False, None), (False, True, "Skin"), (False, True, None)]
+
+
 def test_snapshot_channels_queue_and_last_claim(fake_miner, fake_login):
     reward = Reward("r1", "Skin", "img", 120, progress=0.5)
     camp_ = Campaign("c1", "Camp", "active", None, None, 1, "Game", "", [reward], ["s", "b", "n"])
     fake_miner.campaigns = [camp_]
-    fake_miner.queue = lambda: [camp_] * 12
+    fake_miner.ranking = lambda: Ranking([camp_] * 12, frozenset(), {}, frozenset(), {})
     fake_miner.target = Target(camp_, reward, ChannelInfo("s", 1, 2, True, [1]))
     fake_miner.channels = [
         LiveChannel("S", 5, "T", True, "https://x/t.webp"),
@@ -680,6 +817,9 @@ def test_snapshot_channels_queue_and_last_claim(fake_miner, fake_login):
         "required": 120,
         "can_finish": True,
         "watching": True,
+        "urgent": False,
+        "at_risk": False,
+        "reach": None,
     }
     assert data["last_claim"] == {"reward": "Skin", "campaign": "Camp", "at": "t"}
     assert data["campaigns"][0]["can_finish"] is True
@@ -775,12 +915,7 @@ def test_snapshot_hero_thumbnail_falls_back_to_the_list(fake_miner, fake_login):
     assert snapshot(fake_miner, fake_login, LogBuffer())["target"]["thumbnail"] == (
         "https://x/list.webp"
     )
-    # the channel API's stream.kick.com thumbnail answers 403; the list's image answers 200
-    fake_miner.target.channel.thumbnail = "https://x/own.webp"
-    assert snapshot(fake_miner, fake_login, LogBuffer())["target"]["thumbnail"] == (
-        "https://x/list.webp"
-    )
-    fake_miner.channels = []  # without the livestream route's picture: none, never the blocked one
+    fake_miner.channels = []  # without the livestream route's picture: none
     assert snapshot(fake_miner, fake_login, LogBuffer())["target"]["thumbnail"] == ""
     fake_miner.thumbnail = "https://x/stream.webp"  # read from the livestream route at the watch
     assert snapshot(fake_miner, fake_login, LogBuffer())["target"]["thumbnail"] == (
@@ -1126,7 +1261,7 @@ def test_idle_settings_saved(client, fake_miner):
         ("idle", {"channels": ["a b"]}),
         ("idle", {"channels": ["x" * 51]}),
         ("idle", {"channels": ["a", "a"]}),
-        ("idle", {"channels": [f"c{i}" for i in range(21)]}),
+        ("idle", {"channels": [f"c{i}" for i in range(51)]}),
         ("idle", {"channels": "abc"}),
         ("idle", {}),
         ("idle-watch", {}),
@@ -1170,3 +1305,16 @@ def test_snapshot_has_the_daily_minutes_left(fake_miner, fake_login):
     assert snapshot(fake_miner, fake_login, LogBuffer())["miner"]["daily_left"] is None
     fake_miner.daily_left = 25
     assert snapshot(fake_miner, fake_login, LogBuffer())["miner"]["daily_left"] == 25
+
+
+def test_snapshot_carries_link_state(fake_miner, fake_login):
+    fake_miner.campaigns = [
+        Campaign("c1", "A", "active", None, None, 1, "G", "", organization_id="org1"),
+        Campaign("c2", "B", "active", None, None, 1, "G", ""),
+    ]
+    fake_miner.settings.link_state = {"org1": "owner_unlinked"}
+    rows = snapshot(fake_miner, fake_login, LogBuffer())["campaigns"]
+    assert [(r["link_key"], r["link_state"]) for r in rows] == [
+        ("org1", "owner_unlinked"),
+        ("campaign:c2", None),
+    ]

@@ -120,6 +120,8 @@ def test_settings_round_trip_and_defaults(tmp_path):
         "needs_link": True,
         "signed_out": True,
         "wont_finish": False,
+        "at_risk": True,
+        "kick_trouble": True,
         "new_campaign": False,
         "watching": False,
     }
@@ -198,9 +200,9 @@ async def test_each_key_fires_once_until_cleared():
 
 async def test_queue_full_drops_newest_and_counts():
     sender = notifier()
-    for i in range(25):
-        sender.notify("claimed", f"m{i}", f"r{i}")
-    assert sender.queue.qsize() == 20 and sender.status()["dropped"] == 5
+    for i in range(105):
+        sender.notify("needs_link", f"m{i}", f"c{i}")
+    assert sender.queue.qsize() == 100 and sender.status()["dropped"] == 5
     assert sender.queue.get_nowait()[1] == "m0"
 
 
@@ -216,16 +218,15 @@ async def test_429_retries_once_after_retry_after_then_succeeds():
     assert waits == [1.5] and len(sender.session.posts) == 2 and sender.failing == 0
 
 
-async def test_429_twice_drops_the_message(caplog):
+async def test_429_twice_keeps_the_claim_for_a_later_try(caplog):
     sender = notifier(
         FakeResponse(429, {"retry_after": 0.1}), FakeResponse(429, {"retry_after": 0.1})
     )
     sender.notify("claimed", "hi", "r1")
-    sender.notify("claimed", "second", "r2")
     with caplog.at_level("WARNING"):
         await drain(sender, 3)
-    assert len(sender.session.posts) == 3  # the first message twice, then the next one
-    assert sender.session.posts[2][1]["embeds"][0]["description"] == "second"
+    assert len(sender.session.posts) == 3  # twice refused, then the claim goes through
+    assert sender.session.posts[2][1]["embeds"][0]["description"] == "hi"
     assert URL not in caplog.text and TOKEN not in caplog.text
 
 
@@ -245,11 +246,12 @@ async def test_rejected_webhook_is_marked_failing_and_not_retried(status, caplog
 async def test_server_error_and_network_failure_log_one_warning_each(caplog):
     sender = notifier(500, RequestException(f"could not connect to {URL}"))
     sender.notify("claimed", "one", "r1")
-    sender.notify("claimed", "two", "r2")
     with caplog.at_level("WARNING"):
-        await drain(sender, 2)
+        await drain(sender, 1)
+        sender.notify("claimed", "two", "r2")
+        await drain(sender, 3)  # the network error queues "two" again once
     assert sender.failing == 0
-    assert [r.getMessage() for r in caplog.records] == [
+    assert [r.getMessage() for r in caplog.records][:2] == [
         "Discord webhook failed: HTTP 500",
         "Discord webhook failed: unreachable",
     ]
@@ -322,18 +324,18 @@ def test_route_saves_url_and_events(client, fake_miner):
         "/api/settings/discord", json={"url": f" {URL} ", "events": {"claimed": False}}
     )
     assert response.status_code == 200 and response.json() == {"success": True}
-    assert fake_miner.calls == [("set_discord", URL, {"claimed": False}, False)]
+    assert fake_miner.calls == [("set_discord", URL, {"claimed": False}, False, None)]
     assert URL not in response.text
 
 
 def test_route_empty_url_does_not_clear(client, fake_miner):
     client.post("/api/settings/discord", json={"url": "  ", "events": {"claimed": True}})
-    assert fake_miner.calls == [("set_discord", None, {"claimed": True}, False)]
+    assert fake_miner.calls == [("set_discord", None, {"claimed": True}, False, None)]
 
 
 def test_route_remove(client, fake_miner):
     assert client.post("/api/settings/discord", json={"remove": True}).status_code == 200
-    assert fake_miner.calls == [("set_discord", None, None, True)]
+    assert fake_miner.calls == [("set_discord", None, None, True, None)]
 
 
 @pytest.mark.parametrize("bad", ["http://discord.com/api/webhooks/1/x", "nonsense", f"{URL}?x=1"])
@@ -397,12 +399,12 @@ def test_short_tokens_are_rejected(token):
 
 async def test_dropped_message_is_retried_on_a_later_notify():
     sender = notifier()
-    for i in range(25):
-        sender.notify("claimed", f"m{i}", f"r{i}")
-    assert sender.queue.qsize() == 20
+    for i in range(105):
+        sender.notify("needs_link", f"m{i}", f"c{i}")
+    assert sender.queue.qsize() == 100
     sender.queue.get_nowait()
-    sender.notify("claimed", "m24", "r24")  # was dropped; key forgotten, so it queues now
-    assert sender.queue.qsize() == 20 and sender.queue._queue[-1][1] == "m24"
+    sender.notify("needs_link", "m104", "c104")  # was dropped; key forgotten, so it queues now
+    assert sender.queue.qsize() == 100 and sender.queue._queue[-1][1] == "m104"
 
 
 async def test_failing_404_is_not_cleared_by_an_unreachable_test():
@@ -426,10 +428,11 @@ async def test_sender_survives_an_unexpected_exception(caplog):
 
     sender = notifier(Boom(f"secret {URL}"), 204)
     sender.notify("claimed", "one", "r1")
-    sender.notify("claimed", "two", "r2")
     with caplog.at_level("WARNING"):
-        await drain(sender, 2)
-    assert len(sender.session.posts) == 2
+        await drain(sender, 2)  # the failed claim is sent again
+        sender.notify("claimed", "two", "r2")
+        await drain(sender, 3)
+    assert len(sender.session.posts) == 3
     assert "Boom" in caplog.text and URL not in caplog.text and TOKEN not in caplog.text
 
 
@@ -464,7 +467,7 @@ async def test_messages_skipped_while_failing_are_not_counted():
 
 async def test_dropped_counts_each_pending_message_once():
     sender = notifier()
-    for i in range(20):
+    for i in range(100):
         sender.notify("claimed", f"m{i}", f"r{i}")
     for _ in range(5):  # the same refresh pass repeated while the queue is full
         sender.notify("needs_link", "link", "c1")
@@ -473,13 +476,13 @@ async def test_dropped_counts_each_pending_message_once():
 
 async def test_dropped_resets_after_the_queue_is_delivered():
     sender = notifier()
-    for i in range(20):
+    for i in range(100):
         sender.notify("claimed", f"m{i}", f"r{i}")
     sender.notify("needs_link", "link", "c1")
     assert sender.dropped == 1
     changes = []
     sender.on_change = lambda: changes.append(1)
-    await drain(sender, 20)
+    await drain(sender, 10)  # ten claims per POST
     assert sender.queue.empty() and sender.dropped == 0 and changes
     sender.notify("needs_link", "link", "c1")  # retried and counted afresh if dropped again
     assert sender.queue.qsize() == 1
@@ -569,12 +572,20 @@ def test_embed_drops_unsafe_urls():
     assert embed["thumbnail"] == {"url": good} and embed["image"] == {"url": good}
 
 
+def test_embed_accepts_an_uppercase_https_scheme():
+    # Like the dashboard's safeUrl(): the scheme is case-insensitive.
+    good = "HTTPS://cdn.example/x.png"
+    assert build_embed("watching", "x", image=good)["image"] == {"url": good}
+
+
 def test_every_event_has_title_and_colour():
     assert {e: build_embed(e, "x")["title"] for e in (*EVENTS, "test")} == {
         "claimed": "🎁 Drop Claimed!",
         "needs_link": "Account link needed",
         "signed_out": "Signed out",
         "wont_finish": "Will not finish",
+        "at_risk": "Campaign at risk",
+        "kick_trouble": "Kick trouble",
         "new_campaign": "New campaign",
         "watching": "Now watching",
         "test": "Test message",
@@ -590,16 +601,17 @@ def test_old_settings_file_gets_watching_switch_off():
 
 
 async def test_embed_rejected_falls_back_to_text(caplog):
-    sender = notifier(400, 204, 204)
+    sender = notifier(400, 400, 204, 204)  # the batch, the first alone, its text, the second
     sender.notify("claimed", "Claimed R", "r1", thumbnail="https://x.example/i.png")
     sender.notify("claimed", "x" * 5000, "r2")
     with caplog.at_level("WARNING"):
-        await drain(sender, 3)
-    (_, first), (_, second), (_, third) = sender.session.posts
-    assert "embeds" in first and "embeds" in third
+        await drain(sender, 4)
+    (_, batch), (_, first), (_, second), (_, third) = sender.session.posts
+    assert len(batch["embeds"]) == 2 and "embeds" in first and "embeds" in third
     assert second == {"content": "Claimed R", "allowed_mentions": {"parse": []}}
     assert [r.getMessage() for r in caplog.records] == [
-        "Discord rejected the embed (HTTP 400), sent as text"
+        "Discord rejected a batch (HTTP 400), sending each message alone",
+        "Discord rejected the embed (HTTP 400), sent as text",
     ]
     assert URL not in caplog.text and TOKEN not in caplog.text
     assert sender.failing == 0

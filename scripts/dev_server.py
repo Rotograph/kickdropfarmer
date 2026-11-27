@@ -11,6 +11,7 @@ import copy
 import json
 import logging
 import tempfile
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -22,7 +23,7 @@ from src.config import Settings
 from src.discord import DiscordNotifier
 from src.kick.models import ChannelInfo, LiveChannel, apply_progress, parse_campaigns
 from src.miner import Miner
-from src.selection import Target, eligible
+from src.selection import AtRisk, Target, ranked
 from src.web.app import create_app
 from src.web.auth import WebAuth
 from src.web.state import LogBuffer
@@ -106,7 +107,12 @@ class FakeMiner:
         self.on_change = lambda: None
         self.skipped = {}
         self.followed = {"streamer"}
+        self.followed_live: dict[str, bool | None] = {}
         self.followed_loaded = True
+        self.points = {  # invented balances: earning, flat; the other follows have none yet
+            "streamer": {"balance": 1240, "start": 1190, "since": 0, "state": "earning"},
+            "followed_pro": {"balance": 560, "start": 560, "since": 0, "state": "flat"},
+        }
         self.claims = fake_history()
         campaigns = parse_campaigns(json.loads((FIXTURES / "campaigns.json").read_text()))
         apply_progress(campaigns, json.loads((FIXTURES / "progress.json").read_text()))
@@ -126,6 +132,8 @@ class FakeMiner:
             "https://example.com/connect",
         )
         active[1].organization, active[1].link_url = "Sponsor Co", "https://example.com/sponsor"
+        # One link key per sponsor, so the link state is kept per organization.
+        active[0].organization_id, active[1].organization_id = "dev-org-demo", "dev-org-sponsor"
         # The watched campaign cannot finish: 10 h of watching left, 4 h until it ends.
         reward.required_units = 1000
         active[0].rewards[1].claimed = True
@@ -157,7 +165,7 @@ class FakeMiner:
                 datetime.now(UTC) + delta,
                 datetime.now(UTC) + delta * 3,
             )
-            extra.organization = "Demo Studio"
+            extra.organization, extra.organization_id = "Demo Studio", "dev-org-demo"
             campaigns.append(extra)
         # A fourth open campaign so the queue has four rows.
         fourth = copy.deepcopy(active[1])
@@ -187,13 +195,16 @@ class FakeMiner:
         self.channels_at = datetime.now(UTC) - timedelta(minutes=3)
         self.thumbnail = ""
         self.idle_channel = None
-        self.daily_left = 25
-        self.followed.add("followed_pro")
+        self.daily_left, self.daily_case = 25, "Sunset Reward Case"
+        self.followed.update({"followed_pro", "night_owl", "big_name"})
+        # Kick's live flag per follow: live, offline, unknown
+        self.followed_live = {"streamer": True, "followed_pro": True, "night_owl": False}
+        self.settings.idle_channels = ["night_owl", "other_ranked"]  # the second is not followed
         self.settings.blocked_channels = ["blocked_one"]
 
-    def queue(self):
+    def ranking(self):
         s = self.settings
-        return eligible(
+        ranking = ranked(
             self.campaigns,
             set(s.disabled_campaigns),
             datetime.now(UTC),
@@ -201,13 +212,28 @@ class FakeMiner:
             [g["id"] for g in s.game_order],
             s.unlisted,
             {n.lower() for n in s.ignored_rewards},
-        )[:4]
+            order=s.mining_order,
+            current=self.target.campaign.id,
+        )
+        # The fake data never runs short of time: mark the second row urgent and the third at risk.
+        ids = [c.id for c in ranking.order]
+        urgent, at_risk = frozenset(ids[1:2]), {i: AtRisk("Demo reward", ids[0]) for i in ids[2:3]}
+        return replace(ranking, urgent=urgent, at_risk=at_risk)
 
     def cooldowns(self):
         return [("offline_streamer", 420)]
 
     def daily_minutes(self):
         return self.daily_left
+
+    def case_rows(self):
+        ends = "2026-12-31T00:00:00Z"
+        return [
+            {"name": "Sunset Reward Case", "status": "in_progress", "recurrence": "daily"}
+            | {"progress": 155, "threshold": 180, "ends_at": ends, "counted": True},
+            {"name": "Watch 10 hours", "status": "in_progress", "recurrence": "one_off"}
+            | {"progress": 120, "threshold": 600, "ends_at": "", "counted": False},
+        ]
 
     def stall_status(self):
         return (240.0, 600.0)
@@ -235,8 +261,14 @@ class FakeMiner:
         self.sessions.save(cookies)
         self.on_change()
 
-    def set_mining(self, game_order, unlisted):
-        self.settings.game_order, self.settings.unlisted = game_order, unlisted
+    def set_mining(self, game_order, unlisted, order, mine_unlinked):
+        s = self.settings
+        s.game_order, s.unlisted, s.mining_order, s.mine_unlinked = (
+            game_order,
+            unlisted,
+            order,
+            mine_unlinked,
+        )
         self.on_change()
 
     def set_blocked(self, channels):

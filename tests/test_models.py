@@ -158,16 +158,6 @@ def test_parse_channel_display_fields():
     assert (info.name, info.title, info.viewers) == ("Absi", "Ranked grind, drops on", 1234)
 
 
-def test_parse_channel_thumbnail():
-    info = parse_channel("absi", load("channel_live.json"))
-    assert info.thumbnail.startswith("https://stream.kick.com/")
-    for junk in ("javascript:alert(1)", "", 5, None, {"url": 5}, ["x"]):
-        payload = {"livestream": {"thumbnail": junk if isinstance(junk, dict) else {"url": junk}}}
-        assert parse_channel("s", payload).thumbnail == ""
-    assert parse_channel("s", {"livestream": {"thumbnail": "x"}}).thumbnail == ""
-    assert parse_channel("s", {"livestream": None}).thumbnail == ""
-
-
 def test_parse_channel_display_fields_tolerate_junk():
     payload = {"user": "x", "livestream": {"session_title": 5, "viewer_count": "9"}}
     info = parse_channel("s", payload)
@@ -176,13 +166,30 @@ def test_parse_channel_display_fields_tolerate_junk():
 
 def test_parse_followed_shapes():
     ok = {"channels": [{"channel_slug": "a"}, {"slug": "b"}, {"channel_slug": "c", "slug": "x"}]}
-    assert parse_followed(ok) == {"a", "b", "c"}
+    assert parse_followed(ok) == {"a": None, "b": None, "c": None}
     junk = {
         "channels": [None, 5, "s", {}, {"channel_slug": ""}, {"channel_slug": 3}, {"slug": "d"}]
     }
-    assert parse_followed(junk) == {"d"}
+    assert parse_followed(junk) == {"d": None}
     for bad in (None, [], "x", {}, {"channels": None}, {"channels": {"a": 1}}):
-        assert parse_followed(bad) == set()
+        assert parse_followed(bad) == {}
+
+
+def test_parse_followed_keeps_only_a_bool_live_flag():
+    rows = [
+        {"slug": "a", "is_live": True},
+        {"slug": "b", "is_live": False},
+        {"slug": "c", "is_live": "yes"},
+        {"slug": "d", "is_live": 1},
+        {"slug": "e"},
+    ]
+    assert parse_followed({"channels": rows}) == {
+        "a": True,
+        "b": False,
+        "c": None,
+        "d": None,
+        "e": None,
+    }
 
 
 def test_parse_channel_offline():
@@ -319,15 +326,6 @@ def test_parse_campaigns_reads_the_sponsor_name():
         assert parsed[0].organization == "", junk
     parsed = parse_campaigns({"data": [{"id": "x", "organization": {"name": " Acme "}}]})
     assert parsed[0].organization == "Acme"
-
-
-@pytest.mark.parametrize(
-    "url", ["http://stream.kick.com/a.jpg", "HTTP://stream.kick.com/a.jpg", "ftp://x/y.jpg"]
-)
-def test_parse_channel_drops_non_https_thumbnails(url):
-    assert parse_channel("s", {"livestream": {"thumbnail": {"url": url}}}).thumbnail == ""
-    https = "HTTPS://stream.kick.com/a.jpg"
-    assert parse_channel("s", {"livestream": {"thumbnail": {"url": https}}}).thumbnail == https
 
 
 @pytest.mark.parametrize(
@@ -582,6 +580,19 @@ def test_case_reward_text(reward, text):
     assert reward.text == text
 
 
+def test_parse_challenges_logs_condition_field_names_once_and_no_values(caplog):
+    import src.kick.models as models
+
+    models._case_condition_logged = False
+    payload = load("challenges.json")
+    payload["data"][2]["condition"].update({"type": "watch", "secret": "VALUE-123"})
+    with caplog.at_level("INFO", logger="src.kick.models"):
+        parse_challenges(payload)
+        parse_challenges(payload)
+    lines = [r.getMessage() for r in caplog.records if "Case condition fields" in r.getMessage()]
+    assert lines == ["Case condition fields: ['secret', 'type']"]
+
+
 def test_parse_challenge_reward_logs_field_names_once_and_no_values(caplog):
     import src.kick.models as models
 
@@ -628,3 +639,51 @@ def test_case_field_names_are_truncated_to_30():
 )
 def test_parse_challenge_reward_without_a_success_shape_is_none(payload):
     assert parse_challenge_reward(payload) is None
+
+
+@pytest.mark.parametrize("dots", [".", ".."])
+def test_dot_segments_from_kick_never_reach_a_url_path(dots):
+    # quote() leaves "." and "..", which would leave the path segment of a Kick URL.
+    near = f"{dots}a"  # a real slug may contain dots
+    campaign = {"id": "x", "channels": [{"slug": dots}, {"slug": near}]}
+    assert parse_campaigns({"data": [campaign]})[0].channels == [near]
+    assert parse_followed({"channels": [{"slug": dots}, {"slug": near}]}) == {near: None}
+    rows = [{"channel": {"slug": s}} for s in (dots, near)]
+    assert [c.slug for c in parse_livestreams({"data": {"livestreams": rows}})] == [near]
+    items = [{"id": s, "status": "claimable"} for s in (dots, near)]
+    assert [c.id for c in parse_challenges({"data": items})] == [near]
+
+
+def test_parse_campaigns_reads_the_organization_id():
+    by_name = {c.name: c for c in parse_campaigns(load("campaigns.json"))}
+    assert by_name["Kick + Rust Wallpaper Pack"].organization_id == "01K6WKP5BBMPZJ89G5Y7QK1E9P"
+    for value, expected in (("01ABC", "01ABC"), (42, "42"), (None, ""), (True, ""), ("..", "")):
+        parsed = parse_campaigns({"data": [{"id": "x", "organization": {"id": value}}]})
+        assert parsed[0].organization_id == expected, value
+    for junk in (None, 5, "x", []):
+        parsed = parse_campaigns({"data": [{"id": "x", "organization": junk}]})
+        assert parsed[0].organization_id == ""
+    assert parse_campaigns({"data": [{"id": "x"}]})[0].organization_id == ""
+
+
+def test_parse_points_shapes():
+    from src.kick.models import parse_points
+
+    cases = [
+        ({"data": {"points": 5}}, 5),
+        ({"points": 5}, 5),
+        ({"data": {"points": 0}}, 0),
+        ({"data": None}, None),
+        ({"data": {"points": True}}, None),
+        ({"data": {"points": "5"}}, None),
+        ({"data": {"points": 5.5}}, None),
+        ({"data": {"points": -1}}, None),
+        (True, None),
+        (-1, None),
+        ("5", None),
+        ("<html>nope</html>", None),
+        (None, None),
+        ([], None),
+    ]
+    for payload, want in cases:
+        assert parse_points(payload) == want, payload

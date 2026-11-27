@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from src.auth.session import SessionError, SessionStore
 from src.config import Settings
 from src.discord import DiscordNotifier
+from src.selection import Ranking
 from src.web import auth as auth_module
 from src.web.app import create_app
 from src.web.auth import WebAuth
@@ -31,13 +32,15 @@ class FakeMiner:
         self.settings, self.sessions = Settings(), sessions
         self.state, self.reason, self.path, self.last_refresh = "idle", "", "", None
         self.campaigns, self.target, self.idle_channel = [], None, None
-        self.daily_left = None
+        self.daily_left, self.daily_case, self.rows = None, "", []
         self.skipped, self.claims = {}, []
         self.channels, self.channels_at = [], None
         self.thumbnail = ""
         self.session_checked_at, self.session_check = None, ""
         self.followed: set[str] = set()
+        self.followed_live: dict[str, bool | None] = {}
         self.followed_loaded = False
+        self.points: dict[str, dict] = {}
         self.on_change = lambda: None
         self.calls = []
         self.cookie_failure = None
@@ -47,11 +50,14 @@ class FakeMiner:
     def cooldowns(self):
         return []
 
-    def queue(self):
-        return []
+    def ranking(self):
+        return Ranking([], frozenset(), {}, frozenset(), {})
 
     def daily_minutes(self):
         return self.daily_left
+
+    def case_rows(self):
+        return self.rows
 
     def stall_status(self):
         return None
@@ -70,8 +76,8 @@ class FakeMiner:
     def set_channel(self, campaign_id, slug):
         self.calls.append(("set_channel", campaign_id, slug))
 
-    def set_mining(self, game_order, unlisted):
-        self.calls.append(("set_mining", game_order, unlisted))
+    def set_mining(self, game_order, unlisted, order, mine_unlinked):
+        self.calls.append(("set_mining", game_order, unlisted, order, mine_unlinked))
 
     def set_open_cases(self, enabled):
         self.calls.append(("set_open_cases", enabled))
@@ -79,8 +85,8 @@ class FakeMiner:
     def set_session_check(self, enabled):
         self.calls.append(("set_session_check", enabled))
 
-    def set_discord(self, url=None, events=None, remove=False):
-        self.calls.append(("set_discord", url, events, remove))
+    def set_discord(self, url=None, events=None, remove=False, mention=None):
+        self.calls.append(("set_discord", url, events, remove, mention))
 
     def set_idle_watch(self, enabled):
         self.calls.append(("set_idle_watch", enabled))

@@ -68,10 +68,19 @@ async def fake_browser(mode):
             return web.json_response({})
         if mode == "badtype":
             return web.json_response({"webSocketDebuggerUrl": 123})
-        if mode == "userinfo":
-            return web.json_response(
-                {"webSocketDebuggerUrl": f"ws://127.0.0.1:x@localhost:{port}/ws"}
-            )
+        refused = {
+            "userinfo": f"ws://127.0.0.1:x@localhost:{port}/ws",
+            "userpass": f"ws://u:p!@127.0.0.1:{port}/ws",
+            "emptyuser": f"ws://@127.0.0.1:{port}/ws",
+            "evilhost": f"ws://127.0.0.1.evil.test:{port}/ws",
+            "noport": "ws://127.0.0.1/ws",
+            "bigport": "ws://127.0.0.1:99999/ws",
+            "badport": "ws://127.0.0.1:abc/ws",
+            "fullwidth": f"ws://１２７.0.0.1:{port}/ws",  # normalises to 127.0.0.1
+            "ideographic": f"ws://127。0.0.1:{port}/ws",  # an ideographic dot
+        }
+        if mode in refused:
+            return web.json_response({"webSocketDebuggerUrl": refused[mode]})
         host = "evil.example" if mode == "owner" else "127.0.0.1"
         return web.json_response({"webSocketDebuggerUrl": f"ws://{host}:{port}/ws"})
 
@@ -120,6 +129,14 @@ async def test_cdp_command_returns_result_for_id_1():
         ("missing", "BROWSER_START"),
         ("badtype", "BROWSER_START"),
         ("userinfo", "BROWSER_OWNER"),
+        ("userpass", "BROWSER_OWNER"),
+        ("emptyuser", "BROWSER_OWNER"),
+        ("evilhost", "BROWSER_OWNER"),
+        ("noport", "BROWSER_OWNER"),
+        ("bigport", "BROWSER_OWNER"),
+        ("badport", "BROWSER_OWNER"),
+        ("fullwidth", "BROWSER_OWNER"),
+        ("ideographic", "BROWSER_OWNER"),
     ],
 )
 async def test_cdp_command_errors(mode, code):
@@ -142,11 +159,11 @@ async def test_cdp_command_times_out_on_flood():
         await runner.cleanup()
 
 
-def test_save_replaces_wide_tmp_file(tmp_path):
-    tmp = tmp_path / "session.tmp"
-    tmp.write_text("old")
-    tmp.chmod(0o644)
-    SessionStore(tmp_path / "session.json").save(COOKIES)
+def test_save_replaces_a_wide_session_file(tmp_path):
+    path = tmp_path / "session.json"
+    path.write_text("old")
+    path.chmod(0o644)
+    SessionStore(path).save(COOKIES)
     assert stat.S_IMODE(os.stat(tmp_path / "session.json").st_mode) == 0o600
 
 

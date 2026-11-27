@@ -43,6 +43,16 @@ for key in ("id", "name", "status", "starts_at", "ends_at", "rewards", "channels
     check(f"campaign.{key}", all(key in c for c in campaigns))
 # Global drops (no channels) need category.id to find streamers; some expired campaigns lack it.
 check("active campaign.category.id", all((c.get("category") or {}).get("id") for c in active))
+check(
+    "campaign.organization.id",
+    all(
+        isinstance(o, dict)
+        and isinstance(o.get("id"), (str, int))
+        and not isinstance(o["id"], bool)
+        and o["id"]
+        for o in (c.get("organization") for c in active)
+    ),
+)
 channels = [ch for c in active for ch in c.get("channels") or []]
 orgs = [c.get("organization") for c in active]
 check(
@@ -59,7 +69,9 @@ check(
 status, _ = get("https://web.kick.com/api/v1/drops/progress")
 check("progress endpoint needs auth", status in (401, 403), f"HTTP {status}")
 # Not probed: /api/v1/gamification/challenges (and its /{id}/claim) needs a session, so the
-# probe cannot see it. Its routes and fields come from Kick's web JS.
+# probe cannot see it. Its routes and fields come from Kick's web JS, unverified live.
+# The cases parser (parse_challenges) logs the condition keys besides threshold and progress once
+# (`Case condition fields:`); read them from the miner log after the first run with a session.
 
 status, body = get("https://web.kick.com/api/v1/livestreams?limit=1&sort=viewer_count_desc")
 streams = ((body or {}).get("data") or {}).get("livestreams") or []
@@ -83,7 +95,6 @@ check(
 )
 # Display fields: a missing one only hides text or the picture in the dashboard, so the check never fails the run.
 for name, value in (
-    ("livestream.thumbnail.url", (live.get("thumbnail") or {}).get("url")),
     ("user.username", ((body or {}).get("user") or {}).get("username")),
     ("livestream.session_title", live.get("session_title")),
     ("livestream.viewer_count", live.get("viewer_count")),
@@ -96,7 +107,14 @@ if live.get("is_live"):
     src = (((body or {}).get("data") or {}).get("thumbnail") or {}).get("src")
     print(f"{'PASS' if src else 'WARN'} livestream route data.thumbnail.src")
 
+# The per-entry live flag (parse_followed) needs a session to read; the first live run logs the
+# entry keys as "Followed reply fields:".
 status, _ = get("https://kick.com/api/v2/channels/followed")
 check("followed endpoint needs auth", status == 401, f"HTTP {status}")
+
+# The balance (parse_points) needs a session too; a 401 without one means the route exists (a
+# missing route would answer 404). The reply shape is logged once as "Points reply fields:".
+status, _ = get(f"https://kick.com/api/v2/channels/{slug}/points")
+check("points endpoint needs auth", status == 401, f"HTTP {status} ({slug})")
 
 sys.exit(1 if failed else 0)

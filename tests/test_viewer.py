@@ -143,6 +143,8 @@ async def test_instant_close_keeps_backing_off():
 def test_not_live_channel_rejected():
     with pytest.raises(ValueError, match="not live"):
         ViewerWatch(FakeAPI(), ChannelInfo("s", 5, None, False, []))
+    with pytest.raises(ValueError, match="not live"):  # the viewer frames carry the channel id
+        ViewerWatch(FakeAPI(), ChannelInfo("a", 0, 2, True, [7]))
 
 
 async def test_viewer_calls_on_lost_per_drop():

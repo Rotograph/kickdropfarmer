@@ -24,6 +24,12 @@ def _str(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _segment(value: Any) -> str:
+    # A slug or id that goes into a Kick URL path: quote() keeps "." and "..", which leave it.
+    text = str(value) if value else ""
+    return "" if text in (".", "..") else text
+
+
 def _http_url(value: Any) -> str:
     # Accepts what the dashboard's safeUrl() would link to.
     url = _str(value).strip()
@@ -103,6 +109,7 @@ class Campaign:
     connect_url: str = ""  # set once a claim needs an account link; the dashboard shows it
     link_url: str = ""  # the campaign's account link page from Kick's list
     organization: str = ""  # sponsor name from Kick's list
+    organization_id: str = ""  # a ULID string on every live campaign; "" when missing
 
     @property
     def is_open(self) -> bool:
@@ -119,7 +126,6 @@ class ChannelInfo:
     name: str = ""
     title: str = ""
     viewers: int | None = None
-    thumbnail: str = ""
 
 
 def parse_campaigns(payload: Any) -> list[Campaign]:
@@ -139,13 +145,15 @@ def parse_campaigns(payload: Any) -> list[Campaign]:
             if isinstance(r, dict) and r.get("id")
         ]
         channels = [
-            str(ch["slug"])
+            slug
             for ch in _list(raw.get("channels"))
-            if isinstance(ch, dict) and ch.get("slug")
+            if isinstance(ch, dict) and (slug := _segment(ch.get("slug")))
         ]
         starts_at = _time(raw.get("starts_at"), far=DATE_CAP)
         if starts_at == DATE_CAP:
             continue  # a placeholder start: the campaign never starts, so it is not listed
+        organization = _dict(raw.get("organization"))
+        org_id = _int(organization.get("id"))
         campaigns.append(
             Campaign(
                 id=str(raw["id"]),
@@ -159,7 +167,10 @@ def parse_campaigns(payload: Any) -> list[Campaign]:
                 rewards=rewards,
                 channels=channels,
                 link_url=_http_url(raw.get("connect_url")),
-                organization=_str(_dict(raw.get("organization")).get("name")).strip(),
+                organization=_str(organization.get("name")).strip(),
+                organization_id=str(org_id)
+                if org_id is not None
+                else _segment(_str(organization.get("id"))),
             )
         )
     return campaigns
@@ -198,19 +209,27 @@ def parse_channel(slug: str, payload: Any) -> ChannelInfo:
         name=_str(_dict(data.get("user")).get("username")),
         title=_str(live.get("session_title")),
         viewers=_int(live.get("viewer_count")),
-        # https only: the dashboard CSP (img-src) blocks http images
-        thumbnail=_https_url(_dict(live.get("thumbnail")).get("url")),
     )
 
 
-def parse_followed(payload: Any) -> set[str]:
-    slugs = set()
+def parse_followed(payload: Any) -> dict[str, bool | None]:
+    """Slug -> the entry's bool `is_live`, None when Kick sends no such flag."""
+    slugs: dict[str, bool | None] = {}
     for item in _list(_dict(payload).get("channels")):
         item = _dict(item)
         slug = item.get("channel_slug") or item.get("slug")
-        if isinstance(slug, str) and slug:
-            slugs.add(slug)
+        if isinstance(slug, str) and _segment(slug):
+            live = item.get("is_live")
+            slugs[slug] = live if isinstance(live, bool) else None
     return slugs
+
+
+def parse_points(payload: Any) -> int | None:
+    """`kick.com/api/v2/channels/<slug>/points`: the balance as `data.points` or `points` (shape
+    from Baillora/Kick_Channel_Points_Miner, not run live); None for anything else."""
+    top = _dict(payload)
+    points = _dict(top.get("data")).get("points", top.get("points"))
+    return points if _int(points) is not None and points >= 0 else None
 
 
 @dataclass(frozen=True)
@@ -231,7 +250,7 @@ def parse_livestreams(payload: Any) -> list[LiveChannel]:
     found = []
     for s in _list(_dict(_dict(payload).get("data")).get("livestreams")):
         s = _dict(s)
-        slug = _dict(s.get("channel")).get("slug")
+        slug = _segment(_dict(s.get("channel")).get("slug"))
         if not slug:
             continue
         viewers = _int(s.get("viewer_count"))
@@ -239,7 +258,7 @@ def parse_livestreams(payload: Any) -> list[LiveChannel]:
             viewers = None
         found.append(
             LiveChannel(
-                str(slug),
+                slug,
                 viewers,
                 _str(s.get("title")),
                 True,
@@ -271,22 +290,29 @@ def _minutes(value: Any) -> int | None:
 
 
 _cases_shape_warned = False  # once per process: the list is read after every refresh
+_case_condition_logged = False  # once per process
 
 
 def parse_challenges(payload: Any) -> list[Challenge]:
     """`web.kick.com/api/v1/gamification/challenges`: `data[]` with id, name, status, recurrence,
     active_period.ends_at and condition.threshold/progress (field names from Kick's web JS)."""
-    global _cases_shape_warned  # noqa: PLW0603
+    global _cases_shape_warned, _case_condition_logged  # noqa: PLW0603
     found = []
     data = _dict(payload).get("data")
     items = _list(data)
     for item in items:
         item = _dict(item)
         cid = _int(item.get("id"))
-        cid = str(cid) if cid is not None else _str(item.get("id"))
+        cid = str(cid) if cid is not None else _segment(_str(item.get("id")))
         if cid:
             condition = _dict(item.get("condition"))
             threshold, progress = condition.get("threshold"), condition.get("progress")
+            extra = [n for n in _field_names(condition) if n not in ("threshold", "progress")]
+            if extra and not _case_condition_logged:
+                # key names only, never values: Kick's JS reads no condition type, so this shows
+                # whether a case says what it counts
+                _case_condition_logged = True
+                log.info("Case condition fields: %s", extra)
             # Kick's JS computes threshold - progress, so a missing or null progress is 0.
             if progress is None and _minutes(threshold) is not None:
                 progress = 0

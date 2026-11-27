@@ -336,6 +336,14 @@ function thumbBox(target) {
     return side;
 }
 
+// Channel points of the watched channel; absent until Kick's balance was parsed.
+function pointsLine() {
+    const p = current.points;
+    if (!p) return null;
+    const gain = p.gain > 0 ? ` (+${p.gain.toLocaleString()} this watch)` : '';
+    return el('p', `Channel points on ${p.channel}: ${p.balance.toLocaleString()}${gain}`, { class: 'muted' });
+}
+
 function heroWatching(target, campaigns) {
     const camp = campaigns.find(c => c.id === target.campaign_id);
     const rewardImage = safeUrl(camp?.rewards.find(r => r.name === target.reward)?.image_url);
@@ -370,6 +378,8 @@ function heroWatching(target, campaigns) {
     if (target.viewers != null) line.append(`${NB}· ${target.viewers.toLocaleString()}${NB}viewers`);
     if (current.miner.path) line.append(`${NB}· via ${current.miner.path === 'browser' ? 'browser fallback' : current.miner.path}`);
     info.append(line);
+    const points = pointsLine();
+    if (points) info.append(points);
     if (target.title) info.append(el('p', target.title, { class: 'hero-title clamp', title: target.title }));
     info.append(el('p', null, { class: 'skip-note', role: 'status', 'data-live': 'stall' }));
     info.append(...skipDetails(campaigns, []));  // cooled-down channels are marked in the Channels panel
@@ -398,7 +408,7 @@ function renderNow() {
     const mode = miner.state === 'needs_login' ? 'login' : isPaused() ? 'paused'
         : !miner.mining_enabled || miner.state === 'stopped' ? 'stopped' : target ? 'watching' : 'idle';
     $('now').dataset.mode = mode;
-    const key = JSON.stringify([mode, thumbShown(), target && { ...target, no_progress_seconds: 0 }, cooldowns.map(c => c.slug), miner.reason, miner.idle_channel, miner.path, miner.mining_enabled, miner.paused_until, miner.ignored_rewards, campaigns.map(c => [c.skip_reason, c.finish]), campaigns.find(c => c.id === target?.campaign_id)?.rewards]);
+    const key = JSON.stringify([mode, thumbShown(), target && { ...target, no_progress_seconds: 0 }, cooldowns.map(c => c.slug), miner.reason, miner.idle_channel, miner.path, miner.mining_enabled, miner.paused_until, miner.ignored_rewards, current.points, campaigns.map(c => [c.skip_reason, c.finish]), campaigns.find(c => c.id === target?.campaign_id)?.rewards]);
     fill('now-body', key, () => {
         if (mode === 'watching') return heroWatching(target, campaigns);
         let body;
@@ -423,7 +433,7 @@ function renderNow() {
                 : heroPlain('Idle', null, 'Waiting for a live channel', miner.reason || 'Nothing is being watched right now.');
         }
         const wrap = el('div', null, { class: 'hero' });
-        wrap.append(...body, ...(mode === 'idle' ? skipDetails(campaigns, cooldowns) : []));
+        wrap.append(...body, ...(mode === 'idle' ? [pointsLine(), ...skipDetails(campaigns, cooldowns)].filter(Boolean) : []));
         return [wrap];
     });
     tickNow();
@@ -544,6 +554,7 @@ function renderCampaign(c, watching) {
         a.append(icon('ext'));
         card.append(a);
     }
+    if (safeUrl(c.link_url) && state !== 'expired' && state !== 'finished') card.append(linkRow(c));
 
     if (state === 'expired' || state === 'finished') return card;  // nothing left to mine or prefer
 
@@ -571,6 +582,21 @@ function renderCampaign(c, watching) {
     foot.append(label, actions);
     card.append(foot);
     return card;
+}
+
+const LINK_TEXT = {
+    linked: 'linked (a claim worked)',
+    unlinked: 'not linked (Kick refused a claim)',
+    owner_unlinked: 'not linked (Kick refused a claim)',
+};
+
+// Kick does not say whether the account is linked: the miner learns it from Kick's claim answers.
+function linkRow(c) {
+    const row = el('div', null, { class: 'link-row' });
+    const status = LINK_TEXT[c.link_state] || 'not tested yet (the first reward tests it)';
+    row.append(el('span', 'Sponsor account: ' + status, { class: 'muted' }));
+    if (safeUrl(c.connect_url)) row.append(el('span', 'Kick asks you to link this account', { class: 'muted' }));
+    return row;
 }
 
 // The channel the miner tries first for this campaign. The server reads a name or a kick.com link.
@@ -669,8 +695,9 @@ function renderHealth() {
     const cutoff = Math.max(0, ...logs.map(stampOf)) - 3600e3;
     for (const line of logs) { const level = logLevelOf(line); if (level in counts && stampOf(line) >= cutoff) counts[level]++; }
     const rejected = Boolean(discord.configured && discord.failing);
-    const daily = current.miner.daily_left;
-    fill('health', JSON.stringify([last, total, counts, rejected, daily]) + Math.floor(Date.now() / 60000), () => {
+    const { daily_left: daily, daily_case: dailyCase } = current.miner;
+    const cases = (current.cases || []).map(c => `${c.name} ${c.progress}/${c.threshold} min${c.progress >= c.threshold ? ' (done)' : c.counted ? '' : ' (not counted)'}`);
+    fill('health', JSON.stringify([last, total, counts, rejected, daily, dailyCase, cases]) + Math.floor(Date.now() / 60000), () => {
         const parts = [];
         if (last) {
             const claim = el('span', 'Last claim: ');
@@ -690,7 +717,8 @@ function renderHealth() {
             parts.push(el('span', 'No warnings or errors in the log'));
         }
         if (rejected) parts.push(el('a', 'Discord webhook rejected', { href: '#settings', 'data-fk': 'discord-alert' }));
-        if (daily > 0) parts.push(el('span', `Daily reward: ${daily} min left`));
+        if (daily > 0) parts.push(el('span', `${dailyCase || 'Daily reward'}: ${daily} min left`));
+        if (cases.length) parts.push(el('span', `Cases: ${cases.join(', ')}`));
         return parts;
     });
 }
@@ -794,7 +822,10 @@ function renderQueue() {
         head.append(el('strong', q.name));
         if (q.watching) head.append(mark('Watching', 'ok'));
         if (!q.can_finish) head.append(mark('Will not finish', 'warn'));
+        if (q.urgent) head.append(mark('Ends soon', 'warn'));
+        if (q.at_risk) head.append(mark('At risk', 'warn'));
         body.append(head);
+        if (q.at_risk) body.append(el('p', q.reach ? `Reaches ${q.reach} at most` : 'Reaches no reward', { class: 'muted' }));
         if (q.game && q.game.toLowerCase() !== q.name.toLowerCase()) body.append(el('p', q.game, { class: 'muted' }));
         body.append(el('p', `Next: ${q.reward}`, { class: 'queue-next' }), bar(q.minutes, q.required, 'Progress for ' + q.reward));
         body.append(el('p', `${q.minutes} / ${q.required}${NB}min`, { class: 'muted nw' }));
@@ -1262,15 +1293,16 @@ $('reload').addEventListener('click', async event => {
 
 // ---- Mining priority: every change is saved at once; the list re-renders from the saved copy.
 let savingMining = false;
-async function saveMining(order, unlisted, control, focusKey) {
+async function saveMining(patch, control, focusKey, statusId = 'priority-status') {
     if (savingMining) return;
     savingMining = true;
-    const status = $('priority-status');
+    const status = $(statusId);
     status.textContent = '';
     try {
-        if (!await post('/api/settings/mining', { game_order: order, unlisted }, control)) return;
-        current.miner.game_order = order;
-        current.miner.unlisted = unlisted;
+        const next = { ...current.miner, ...patch };
+        const body = { game_order: next.game_order, unlisted: next.unlisted, order: next.mining_order, mine_unlinked: next.mine_unlinked };
+        if (!await post('/api/settings/mining', body, control)) return;
+        Object.assign(current.miner, patch);
         renderPriority();
         renderCampaigns();
         if (focusKey) focusFk($('priority'), focusKey)?.focus();
@@ -1295,7 +1327,7 @@ function priorityRow(game, index, order, games) {
     const move = (by, key) => button => {
         const next = order.slice();
         next.splice(index + by, 0, next.splice(index, 1)[0]);
-        return saveMining(next, current.miner.unlisted, button, key + game.id);
+        return saveMining({ game_order: next }, button, key + game.id);
     };
     actions.append(
         make('up', 'Move up', 'up', index === 0, move(-1, 'up')),
@@ -1303,7 +1335,7 @@ function priorityRow(game, index, order, games) {
         make('close', 'Remove', 'rm', false, button => {
             const next = order.filter(g => g.id !== game.id);
             const neighbour = order[index + 1] || order[index - 1];
-            return saveMining(next, current.miner.unlisted, button, neighbour ? 'rm' + neighbour.id : 'add');
+            return saveMining({ game_order: next }, button, neighbour ? 'rm' + neighbour.id : 'add');
         }),
     );
     item.append(el('span', String(index + 1), { class: 'rank' }), name, actions);
@@ -1311,7 +1343,7 @@ function priorityRow(game, index, order, games) {
 }
 
 function renderPriority() {
-    const { game_order: order, unlisted } = current.miner;
+    const { game_order: order, unlisted, mining_order: miningOrder, mine_unlinked: mineUnlinked } = current.miner;
     const games = new Map();  // game id -> name, for games with a current campaign
     for (const c of current.campaigns) if (c.game_id != null && !games.has(c.game_id)) games.set(c.game_id, c.game || 'Game ' + c.game_id);
     fill('priority-list', JSON.stringify([order, [...games.keys()]]), () => order.map((g, i) => priorityRow(g, i, order, games)));
@@ -1320,6 +1352,8 @@ function renderPriority() {
     fill('priority-add', JSON.stringify(choices), () => [el('option', choices.length ? 'Choose a game' : 'No other games in the campaigns', { value: '' }),
         ...choices.map(([id, name]) => el('option', name, { value: String(id) }))]);
     for (const radio of document.querySelectorAll('input[name=unlisted]')) radio.checked = radio.value === unlisted;
+    for (const radio of document.querySelectorAll('input[name=mining-order]')) radio.checked = radio.value === miningOrder;
+    $('mine-unlinked').checked = mineUnlinked;
 }
 $('priority-add-btn').dataset.fk = 'add';
 $('priority-add-btn').addEventListener('click', event => {
@@ -1328,13 +1362,14 @@ $('priority-add-btn').addEventListener('click', event => {
     const name = [...select.selectedOptions[0].textContent].slice(0, 100).join('');  // the server caps names at 100 characters
     const order = current.miner.game_order;
     if (order.length >= 200) { $('priority-status').textContent = 'The list holds at most 200 games.'; return; }
-    saveMining([...order, { id, name }], current.miner.unlisted, event.currentTarget, 'add');
+    saveMining({ game_order: [...order, { id, name }] }, event.currentTarget, 'add');
 });
-for (const radio of document.querySelectorAll('input[name=unlisted]')) {
-    radio.addEventListener('change', () => {
-        if (savingMining) renderPriority(); else saveMining(current.miner.game_order, radio.value, radio, null);
-    });
-}
+const miningControl = (control, key, value) => control.addEventListener('change', () => {
+    if (savingMining) renderPriority(); else saveMining({ [key]: value(control) }, control, null, 'mining-status');
+});
+for (const radio of document.querySelectorAll('input[name=unlisted]')) miningControl(radio, 'unlisted', r => r.value);
+for (const radio of document.querySelectorAll('input[name=mining-order]')) miningControl(radio, 'mining_order', r => r.value);
+miningControl($('mine-unlinked'), 'mine_unlinked', box => box.checked);
 
 // ---- Switches saved at once (reward cases, daily session check, idle watch): the box returns to the saved state when the save fails.
 // The idle channel list is in LISTS below.
@@ -1364,6 +1399,7 @@ let discordBusy = false;
 function renderDiscord() {
     const d = current.discord;
     setText($('discord-hint'), d.configured ? 'Webhook ending in …' + d.hint : 'No webhook saved.');
+    setText($('discord-mention-hint'), d.mention ? 'Mention ending in …' + d.mention_hint : 'No mention saved.');
     for (const id of ['discord-test', 'discord-remove']) $(id).hidden = !d.configured;
     for (const box of document.querySelectorAll('#discord [data-event]')) {
         if (!discordBusy) box.checked = !!d.events[box.dataset.event];
@@ -1401,6 +1437,15 @@ $('discord-form').addEventListener('submit', async event => {
     if (!result) return;
     if (result.status === 200) { input.value = ''; say(discordStatus, 'Saved'); }
     else if (result.status === 422) say(discordStatus, 'That is not a Discord webhook URL.');
+    else say(discordStatus, 'The request failed. Try again.');
+});
+$('discord-mention-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const input = $('discord-mention');
+    const result = await discordPost('/api/settings/discord', { mention: input.value.trim() }, $('discord-mention-save'));
+    if (!result) return;
+    if (result.status === 200) { input.value = ''; say(discordStatus, 'Saved'); }
+    else if (result.status === 400) say(discordStatus, 'That is not a Discord user id or & and a role id.');
     else say(discordStatus, 'The request failed. Try again.');
 });
 $('discord-test').addEventListener('click', async event => {
@@ -1488,6 +1533,7 @@ async function saveList(kind, items, control, focusKey) {
         if (!await post(LISTS[kind].path, { [LISTS[kind].body]: items }, control)) return false;
         current.miner[LISTS[kind].key] = items;
         renderLists();
+        if (kind === 'idle') loadFollowed();  // a channel taken off the ranking is a follow again
         renderCampaigns();
         if (focusKey && inSettings) focusFk($('settings-groups'), focusKey)?.focus();
         say(status, 'Saved');
@@ -1526,7 +1572,9 @@ function ignoreButton(r, c, ignored) {
 }
 
 function renderLists() {
+    renderIdle();
     for (const kind of Object.keys(LISTS)) {
+        if (kind === 'idle') continue;  // ranked rows have their own buttons, in renderIdle
         const items = listOf(kind);
         fill(kind + '-list', JSON.stringify(items), () => items.map((name, i) => {
             const item = el('li');
@@ -1541,7 +1589,78 @@ function renderLists() {
         $(kind + '-empty').hidden = items.length > 0;
     }
 }
+// ---- Followed channels: the ranked idle list (move, unrank) and the follows not ranked yet.
+const MAX_IDLE = 50;  // as MAX_IDLE in src/config.py
+let followedRows = { ranked: [], unranked: [] }, loadingFollowed = false;
+// Read on each state event while Settings is open; the server answers from its cache, with no Kick request.
+async function loadFollowed() {
+    if (loadingFollowed) return;
+    loadingFollowed = true;
+    try {
+        const response = await fetch('/api/followed', { cache: 'no-store' });
+        if (response.ok) { followedRows = await response.json(); renderIdle(); }
+    } catch (_) { /* the card keeps its last rows */ } finally {
+        loadingFollowed = false;
+    }
+}
+const liveText = live => live === true ? 'Live' : live === false ? 'Offline' : '';
+// Badge from the miner's balance reading (state: earning, flat, or unknown); only for channels it has read.
+const pointsText = p => p ? `${p.balance.toLocaleString()} points${p.state === 'earning' ? ', earning' : p.state === 'flat' ? ', flat' : ''}` : '';
+function channelLabel(slug, live, points) {
+    const label = el('span', slug, { class: 'gname' });
+    if (liveText(live)) label.append(el('span', liveText(live), { class: 'muted' }));
+    if (points) label.append(el('span', pointsText(points), { class: 'muted' }));
+    return label;
+}
+function idleRow(name, index, items, row) {
+    const item = el('li');
+    const actions = el('div', null, { class: 'row-actions' });
+    const make = (iconName, verb, key, disabled, next, focusKey) => {
+        const button = el('button', null, { type: 'button', class: 'secondary icon-btn', 'aria-label': `${verb} ${name}`, 'data-fk': `${key}:idle:${name}` });
+        button.append(icon(iconName));
+        if (disabled) button.setAttribute('aria-disabled', 'true');
+        button.addEventListener('click', () => { if (!disabled) saveList('idle', next(), button, focusKey); });
+        return button;
+    };
+    const moved = by => () => {
+        const next = items.slice();
+        next.splice(index + by, 0, next.splice(index, 1)[0]);
+        return next;
+    };
+    const neighbour = items[index + 1] ?? items[index - 1];
+    actions.append(
+        make('up', 'Move up', 'up', index === 0, moved(-1), `up:idle:${name}`),
+        make('down', 'Move down', 'down', index === items.length - 1, moved(1), `down:idle:${name}`),
+        make('close', 'Unrank', 'rm', false, () => items.filter(n => n !== name), neighbour === undefined ? 'idle-add' : `rm:idle:${neighbour}`),
+    );
+    item.append(el('span', String(index + 1), { class: 'rank' }), channelLabel(name, row?.live, row?.points), actions);
+    return item;
+}
+function followRow(row, ranked) {
+    const slug = row.slug.toLowerCase();
+    const item = el('li');
+    item.append(channelLabel(row.slug, row.live, row.points));
+    if (/^[a-z0-9_-]{1,50}$/.test(slug)) {  // the server refuses other names
+        const button = el('button', 'Rank', { type: 'button', class: 'secondary', 'aria-label': 'Rank ' + row.slug, 'data-fk': 'rank:idle:' + slug });
+        button.addEventListener('click', () => {
+            if (ranked.length >= MAX_IDLE) { $('idle-status').textContent = `The list holds at most ${MAX_IDLE} channels.`; return; }
+            saveList('idle', [...ranked, slug], button, 'rm:idle:' + slug);
+        });
+        item.append(button);
+    }
+    return item;
+}
+function renderIdle() {
+    const ranked = listOf('idle');
+    const rows = new Map([...followedRows.ranked, ...followedRows.unranked].map(r => [r.slug.toLowerCase(), r]));
+    const rest = followedRows.unranked.filter(r => !ranked.includes(r.slug.toLowerCase()));
+    fill('idle-list', JSON.stringify([ranked, ranked.map(n => [rows.get(n)?.live, rows.get(n)?.points])]), () => ranked.map((name, i) => idleRow(name, i, ranked, rows.get(name))));
+    fill('followed-list', JSON.stringify([rest, ranked]), () => rest.map(r => followRow(r, ranked)));
+    $('idle-empty').hidden = ranked.length > 0;
+    $('followed-empty').hidden = rest.length > 0;
+}
 function renderFollowed() {
+    if (page === 'settings') loadFollowed();
     const { loaded, count } = current.followed;
     $('followed-info').textContent = loaded ? 'Followed channels: ' + count : 'Followed channels: not loaded';
 }
@@ -1561,7 +1680,7 @@ function addChannel(kind, limit, dupText) {
     });
 }
 addChannel('blocked', 200, ' is already blocked.');
-addChannel('idle', 20, ' is already listed.');
+addChannel('idle', MAX_IDLE, ' is already ranked.');
 
 // Hash routing: #main (also #dashboard), #inventory, #history, #settings, #help. Unknown hashes keep the page.
 function showPage(name, focus) {

@@ -3,7 +3,14 @@ from collections import deque
 from datetime import UTC, datetime
 
 from src.auth.session import session_expires
-from src.selection import can_finish, finish_info, next_reward, override_usable
+from src.selection import (
+    can_finish,
+    finish_info,
+    link_key,
+    next_reward,
+    override_usable,
+    points_key,
+)
 from src.web import auth as auth_module
 from src.web.diagnostics import redact_log
 
@@ -35,6 +42,31 @@ def _iso(value):
     return value.isoformat() if value else None
 
 
+def followed_rows(miner) -> dict:
+    """The ranked idle list, then follows not on it (blocked ones left out), from what the
+    miner already holds. `live` is Kick's flag from the last refresh, None when unknown."""
+    s = miner.settings
+
+    def row(slug):
+        found = miner.points.get(slug.lower())
+        return {
+            "slug": slug,
+            "live": miner.followed_live.get(slug.lower()),
+            "points": found and {"balance": found["balance"], "state": found["state"]},
+        }
+
+    ranked = set(s.idle_channels)
+    follows = sorted(miner.followed, key=lambda f: points_key(miner.points, f))
+    return {
+        "ranked": [row(c) for c in s.idle_channels],
+        "unranked": [
+            row(c)
+            for c in follows
+            if c.lower() not in ranked and c.lower() not in s.blocked_channels
+        ],
+    }
+
+
 def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict:
     now = now or datetime.now(UTC)
     disabled = set(miner.settings.disabled_campaigns)
@@ -64,6 +96,10 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
             or miner.thumbnail
         )
     claim = miner.claims[0] if miner.claims else None
+    ranking = miner.ranking()
+    # Balance of the watched (mining or idle) channel; None until one was parsed.
+    channel = target.channel if target else miner.idle_channel
+    balance = miner.points.get(channel.slug.lower()) if channel else None
     return {
         "miner": {
             "state": miner.state,
@@ -73,13 +109,16 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
             "mining_enabled": miner.settings.mining_enabled,
             "game_order": miner.settings.game_order,
             "unlisted": miner.settings.unlisted,
+            "mining_order": miner.settings.mining_order,
+            "mine_unlinked": miner.settings.mine_unlinked,
             "open_cases": miner.settings.open_cases,
             "session_check": miner.settings.session_check,
             "blocked_channels": miner.settings.blocked_channels,
             "idle_watch": miner.settings.idle_watch,
             "idle_channels": miner.settings.idle_channels,
             "idle_channel": miner.idle_channel.slug if miner.idle_channel is not None else "",
-            "daily_left": miner.daily_minutes(),
+            "daily_left": (left := miner.daily_minutes()),
+            "daily_case": miner.daily_case if left else "",
             "ignored_rewards": miner.settings.ignored_rewards,
             "paused_until": miner.settings.paused_until,
         },
@@ -101,6 +140,13 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
             "no_progress_seconds": round(stall[0]) if stall else 0,
             "stall_window": round(stall[1]) if stall else 0,
         },
+        "points": balance
+        and {
+            "channel": channel.slug,
+            "balance": balance["balance"],
+            "gain": balance["balance"] - balance["start"],
+            "state": balance["state"],
+        },
         "channels": [
             {
                 "slug": c.slug,
@@ -115,6 +161,7 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
             }
             for c in shown
         ],
+        "cases": miner.case_rows(),
         "channels_at": _iso(miner.channels_at),
         "channel_mode": channel_mode,
         "queue": [
@@ -127,8 +174,11 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
                 "required": reward.required_units,
                 "can_finish": can_finish(c, now, ignored),
                 "watching": target is not None and target.campaign.id == c.id,
+                "urgent": c.id in ranking.urgent,
+                "at_risk": c.id in ranking.at_risk,
+                "reach": ranking.at_risk[c.id].reach if c.id in ranking.at_risk else None,
             }
-            for c in miner.queue()[:QUEUE_SHOWN]
+            for c in ranking.order[:QUEUE_SHOWN]
             for reward in [next_reward(c, ignored)]
         ],
         "last_claim": None
@@ -160,6 +210,8 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
                 "connect_url": c.connect_url,
                 "link_url": c.link_url,
                 "organization": c.organization,
+                "link_key": link_key(c),
+                "link_state": miner.settings.link_state.get(link_key(c)),
                 "finish": finish,
                 "can_finish": can_finish(c, now, ignored),
                 "will_finish": (finish or {}).get("will_finish"),

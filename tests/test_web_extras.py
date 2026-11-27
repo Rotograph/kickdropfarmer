@@ -4,11 +4,12 @@ import re
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
 
-from src.kick.models import Campaign, Reward
+from src.kick.models import Campaign, ChannelInfo, Reward
 from src.web.app import create_app
 from src.web.diagnostics import redact, redact_log
 from src.web.state import LogBuffer, snapshot
@@ -40,6 +41,52 @@ def test_finish_uses_the_largest_remaining_reward(fake_miner, fake_login):
     ]
     result = finish_of(camp(rewards), fake_miner, fake_login)
     assert result == {"needed_minutes": 60, "will_finish": True}  # max(30, 60, 30), not the sum
+
+
+def test_followed_route_sends_no_kick_request(client, fake_miner):
+    fake_miner.api = MagicMock()
+    fake_miner.settings.idle_channels = ["rank_b", "rank_a"]
+    fake_miner.settings.blocked_channels = ["blocked"]
+    fake_miner.followed = {"Zed", "rank_a", "bee", "blocked"}
+    fake_miner.followed_live = {"zed": True, "bee": False}
+    data = client.get("/api/followed").json()
+    assert data == {
+        "ranked": [
+            {"slug": "rank_b", "live": None, "points": None},
+            {"slug": "rank_a", "live": None, "points": None},
+        ],
+        "unranked": [
+            {"slug": "bee", "live": False, "points": None},
+            {"slug": "Zed", "live": True, "points": None},
+        ],
+    }
+    assert fake_miner.api.mock_calls == []
+
+
+def test_followed_route_carries_points_and_orders_unranked_by_signal(client, fake_miner):
+    fake_miner.settings.idle_channels = ["rank_a"]
+    fake_miner.followed = {"rank_a", "bee", "cat", "dog"}
+    fake_miner.points = {
+        "rank_a": {"balance": 7, "start": 7, "since": 0, "state": "flat"},
+        "bee": {"balance": 5, "start": 5, "since": 0, "state": "flat"},
+        "dog": {"balance": 9, "start": 1, "since": 0, "state": "earning"},
+    }
+    data = client.get("/api/followed").json()
+    assert data["ranked"] == [
+        {"slug": "rank_a", "live": None, "points": {"balance": 7, "state": "flat"}}
+    ]
+    assert [r["slug"] for r in data["unranked"]] == ["dog", "cat", "bee"]
+    assert data["unranked"][0]["points"] == {"balance": 9, "state": "earning"}
+
+
+def test_snapshot_points_belong_to_the_watched_channel(fake_miner, fake_login):
+    fake_miner.points = {"x": {"balance": 150, "start": 100, "since": 0, "state": "earning"}}
+    assert snapshot(fake_miner, fake_login, LogBuffer(), now=NOW)["points"] is None
+    fake_miner.idle_channel = ChannelInfo("X", 1, 2, True, [])
+    points = snapshot(fake_miner, fake_login, LogBuffer(), now=NOW)["points"]
+    assert points == {"channel": "X", "balance": 150, "gain": 50, "state": "earning"}
+    fake_miner.points = {}  # no balance parsed yet: the dashboard hides the line
+    assert snapshot(fake_miner, fake_login, LogBuffer(), now=NOW)["points"] is None
 
 
 def test_finish_will_not_finish(fake_miner, fake_login):
@@ -509,3 +556,35 @@ def test_frame_rule_is_fast_on_a_long_line(fn):
         start = time.perf_counter()
         fn(line)
         assert time.perf_counter() - start < 0.05
+
+
+def link_client(fake_miner, fake_login, web_auth, **kw):
+    fake_miner.campaigns = [camp([], organization_id="org1")]
+    app = create_app(fake_miner, fake_login, web_auth, LogBuffer())
+    return TestClient(app, base_url="http://localhost", headers=H, **kw)
+
+
+def test_link_state_has_no_override_route_or_button(web_dir, fake_miner, fake_login, web_auth):
+    with link_client(fake_miner, fake_login, web_auth) as client:
+        reply = client.post("/api/settings/link", json={"key": "org1", "state": "linked"})
+    assert reply.status_code in (404, 405)
+    assert fake_miner.calls == []
+    assert "settings/link" not in (Path(__file__).parent.parent / "web/static/app.js").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_mining_route_stores_order_and_mine_unlinked(web_dir, fake_miner, fake_login, web_auth):
+    body = {"game_order": [], "unlisted": "skip", "order": "ending_soonest", "mine_unlinked": True}
+    with link_client(fake_miner, fake_login, web_auth) as client:
+        assert client.post("/api/settings/mining", json=body).status_code == 200
+        for bad in ({"order": "soon"}, {"mine_unlinked": "yes"}, {"order": None}):
+            assert client.post("/api/settings/mining", json={**body, **bad}).status_code == 422
+    assert fake_miner.calls == [("set_mining", [], "skip", "ending_soonest", True)]
+
+
+def test_snapshot_has_mining_order(fake_miner, fake_login):
+    fake_miner.settings.mining_order = "ending_soonest"
+    fake_miner.settings.mine_unlinked = True
+    miner = snapshot(fake_miner, fake_login, LogBuffer())["miner"]
+    assert (miner["mining_order"], miner["mine_unlinked"]) == ("ending_soonest", True)

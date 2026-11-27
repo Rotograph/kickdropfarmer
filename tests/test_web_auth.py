@@ -3,6 +3,8 @@
 
 import asyncio
 import json
+import socket
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -284,6 +286,105 @@ class TestDashboardAuth:
         origin = DashboardOrigin("http://kdm.lan:8080")
         connection = SimpleNamespace(headers={"host": host})
         assert origin.host_allowed(connection) is allowed
+
+    def by_address(self, tmp_path, fake_miner, fake_login, hashed, public, base_url, origin):
+        auth = WebAuth(tmp_path / "web_auth.json", public)
+        auth.save(hashed, {})
+        app = create_app(fake_miner, fake_login, auth, LogBuffer())
+        return TestClient(app, base_url=base_url, headers={"X-KDM-Request": "1", "Origin": origin})
+
+    def test_ip_login_with_public_base_url(self, tmp_path, fake_miner, fake_login, hashed):
+        ip = "http://203.0.113.5:8080"
+        with self.by_address(
+            tmp_path, fake_miner, fake_login, hashed, "http://kdm.lan:8080", ip, ip
+        ) as c:
+            assert login(c).status_code == 200
+
+    def test_https_public_url_marks_only_its_own_cookie_secure(
+        self, tmp_path, fake_miner, fake_login, hashed
+    ):
+        public = "https://kdm.example"
+        by_ip = "http://203.0.113.5:8080"
+        with self.by_address(tmp_path, fake_miner, fake_login, hashed, public, by_ip, by_ip) as c:
+            response = login(c)
+        assert response.status_code == 200
+        assert "secure" not in response.headers["set-cookie"].lower()
+        with self.by_address(tmp_path, fake_miner, fake_login, hashed, public, public, public) as c:
+            response = login(c)
+        assert response.status_code == 200
+        assert "secure" in response.headers["set-cookie"].lower()
+
+    def test_public_origin_through_a_proxy_that_keeps_the_ip_host(
+        self, tmp_path, fake_miner, fake_login, hashed
+    ):
+        public = "https://kdm.example"
+        with self.by_address(
+            tmp_path, fake_miner, fake_login, hashed, public, "http://198.51.100.2:8080", public
+        ) as c:
+            response = login(c)
+        assert response.status_code == 200
+        assert "secure" in response.headers["set-cookie"].lower()
+
+    def test_public_base_url_still_refuses_foreign_hosts_and_origins(
+        self, tmp_path, fake_miner, fake_login, hashed
+    ):
+        ip = "http://203.0.113.5:8080"
+        with self.by_address(
+            tmp_path, fake_miner, fake_login, hashed, "http://kdm.lan:8080", ip, ip
+        ) as c:
+            assert login(c).status_code == 200  # control: the IP's own origin passes
+            assert login(c, password="wrong").status_code == 401
+            assert login(c).status_code == 200
+            assert c.get("/api/state", headers={"Host": "evil.test"}).status_code == 400
+            evil = {"Origin": "http://evil.test"}
+            assert login(c).status_code == 200
+            assert (
+                c.post("/api/auth/login", headers=evil, json={"password": PASSWORD}).status_code
+                == 403
+            )
+            polling = "/socket.io/?EIO=4&transport=polling"
+            assert c.post(polling, headers=evil).status_code == 403
+            assert c.post(polling).status_code != 403
+
+    def test_vnc_by_ip_with_public_base_url(self, tmp_path, fake_miner, fake_login, hashed):
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+
+        def serve():
+            connection, _ = server.accept()
+            connection.sendall(b"RFB 003.008\n")
+            time.sleep(2)
+
+        threading.Thread(target=serve, daemon=True).start()
+        fake_login.state, fake_login.attempt = "sign_in", 1
+        fake_login.desktop = SimpleNamespace(port=server.getsockname()[1])
+        ip = "http://203.0.113.5:8080"
+        with self.by_address(
+            tmp_path, fake_miner, fake_login, hashed, "http://kdm.lan:8080", ip, ip
+        ) as c:
+            assert login(c).status_code == 200
+            headers = {
+                "Host": "203.0.113.5:8080",  # the test client's websocket sends its own Host otherwise
+                "Cookie": f"{WebAuth.COOKIE}={c.cookies.get(WebAuth.COOKIE)}",
+            }
+            with c.websocket_connect("/api/session/vnc", headers={**headers, "Origin": ip}) as ws:
+                assert ws.receive_bytes() == b"RFB 003.008\n"
+                # Wait for the bridge's closing frame: the test client cancels the app task
+                # right after its own disconnect, which races the bridge's cleanup.
+                ws.close()
+                with pytest.raises(WebSocketDisconnect):
+                    while True:
+                        ws.receive_bytes()
+            with (
+                pytest.raises(WebSocketDisconnect) as error,
+                c.websocket_connect(
+                    "/api/session/vnc", headers={**headers, "Origin": "http://evil.test"}
+                ),
+            ):
+                pass
+            assert error.value.code == 1008
+        server.close()
 
     def test_security_headers_on_dashboard(self, client):
         response = client.get("/")

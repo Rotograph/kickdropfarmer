@@ -17,6 +17,15 @@ REFUSED = {403, 429}  # statuses that end a pick instead of skipping one channel
 FINISH_GRACE = timedelta(minutes=5)
 
 
+POINTS_ORDER = {"earning": 0, "flat": 2}  # anything else, unknown included, sorts between
+
+
+def points_key(points: Mapping[str, Mapping], slug: str) -> tuple[int, str]:
+    """Sort key for unranked follows: earning, unknown, flat, then by name. Never excludes."""
+    state = points.get(slug.lower(), {}).get("state")
+    return POINTS_ORDER.get(state, 1), slug.lower()
+
+
 @dataclass
 class Target:
     campaign: Campaign
@@ -87,6 +96,236 @@ def unlisted_skipped(category_id: int | None, game_ids, unlisted: str) -> bool:
     return unlisted == "skip" and bool(game_ids) and category_id not in game_ids
 
 
+MARGIN = 30  # minutes; our choice: a 10-minute stall window plus four 5-minute refreshes
+
+
+def wanted_tiers(campaign: Campaign, ignored: frozenset[str] | set[str]) -> dict[int, str]:
+    """Minutes still needed per wanted reward (gap -> reward name), smallest first."""
+    tiers: dict[int, str] = {}
+    for r in campaign.rewards:
+        if not r.claimed and not r.done and reward_key(r.name) not in ignored:
+            tiers.setdefault(max(0, r.required_units - r.minutes), r.name)
+    return dict(sorted(tiers.items()))
+
+
+def reachable_need(
+    campaign: Campaign, now: datetime, ignored: frozenset[str] | set[str] = frozenset()
+) -> int:
+    """Minutes to the last wanted tier that fits before the end; with none fitting, the next one's."""
+    gaps = list(wanted_tiers(campaign, ignored))
+    if not gaps:
+        return 0
+    if campaign.ends_at is None:
+        return gaps[-1]
+    start = max(now, campaign.starts_at or now)
+    room = (campaign.ends_at + FINISH_GRACE - start).total_seconds() / 60
+    return max((g for g in gaps if g <= room), default=gaps[0])
+
+
+def link_key(campaign: Campaign) -> str:
+    """The key of the campaign's account link state: its sponsor, else the campaign itself."""
+    return campaign.organization_id or "campaign:" + campaign.id
+
+
+def link_reason(c: Campaign, links: Mapping[str, str] | None) -> str | None:
+    if links is None:
+        return None
+    if c.connect_url:
+        return "needs an account link"
+    if c.link_url and links.get(link_key(c)) in ("unlinked", "owner_unlinked"):
+        return f"link your {c.organization or 'sponsor'} account first"
+    return None
+
+
+@dataclass(frozen=True)
+class AtRisk:
+    reach: str | None  # the reward name it still reaches, None for none
+    blocker: str | None  # campaign id of the higher campaign in the way
+
+
+@dataclass(frozen=True)
+class Ranking:
+    order: list[Campaign]
+    urgent: frozenset[str]
+    at_risk: Mapping[str, AtRisk]
+    follow_ok: frozenset[str]
+    skipped: Mapping[str, str]  # campaign id -> skip reason
+
+
+@dataclass
+class _Job:
+    id: str
+    deadline: float
+    need: float
+
+
+def _edf(jobs: list[_Job], start: float) -> dict[str, float]:
+    t, out = start, {}
+    for j in sorted(jobs, key=lambda j: j.deadline):
+        t += j.need
+        out[j.id] = t
+    return out
+
+
+def _admit(members: list[_Job], j: _Job, tiers: list[int], current: str | None) -> int | None:
+    """The largest tier that keeps the schedule feasible and delayed members' margin; the running
+    target keeps its place with a smaller band (hysteresis). None: outside, need = smallest tier."""
+    before = _edf(members, 0)
+    band = MARGIN - 5 if j.id == current else MARGIN
+    for g in sorted(tiers, reverse=True):
+        j.need = g
+        after = _edf([*members, j], 0)
+        if all(after[x.id] <= x.deadline for x in [*members, j]) and all(
+            after[m.id] <= m.deadline - band or after[m.id] == before[m.id] for m in members
+        ):
+            return g
+    j.need = tiers[0]
+    return None
+
+
+def _safe(c: _Job, left: list[_Job], t: float, current: str | None) -> bool:
+    """Whether c first, then EDF of the other members, keeps every deadline and every margin that
+    plain EDF keeps (the running target needs 5 more minutes so progress jitter cannot flip it)."""
+    base = _edf(left, t)
+    others = [j for j in left if j is not c]
+    fin = _edf(others, t + c.need)
+
+    def margin(j: _Job) -> int:
+        return MARGIN + 5 if j.id == current else MARGIN
+
+    return all(fin[j.id] <= j.deadline for j in others) and all(
+        fin[j.id] <= j.deadline - margin(j) for j in others if base[j.id] <= j.deadline - MARGIN
+    )
+
+
+def _deadline_order(
+    items: list[Campaign], now: datetime, ignored, current: str | None
+) -> tuple[list[Campaign], frozenset[str], dict[str, AtRisk], frozenset[str]]:
+    """Admission by priority order over the can-finish campaigns, given in priority order."""
+    members: list[_Job] = []
+    jobs: list[_Job] = []
+    at_risk: dict[str, AtRisk] = {}
+    for c in items:
+        tiers = wanted_tiers(c, ignored)
+        gaps = list(tiers)
+        deadline = (
+            float("inf")
+            if c.ends_at is None
+            else (c.ends_at + FINISH_GRACE - now).total_seconds() / 60
+        )
+        j = _Job(c.id, deadline, gaps[0])
+        want = reachable_need(c, now, ignored)
+        joined = _admit(members, j, gaps, current)
+        if joined != want:
+            need = j.need
+            blocker = next(
+                (
+                    m.id
+                    for m in members
+                    if _admit([x for x in members if x is not m], j, gaps, current) == want
+                ),
+                None,
+            )
+            j.need = need
+            at_risk[c.id] = AtRisk(None if joined is None else tiers[joined], blocker)
+        if joined is not None:
+            members.append(j)
+        jobs.append(j)
+    ids = {j.id for j in members}
+    left, out, t = list(jobs), [], 0.0
+    while left:
+        sr = [j for j in left if j.id in ids]
+        head = left[0]
+        pick = head if not sr or _safe(head, sr, t, current) else min(sr, key=lambda j: j.deadline)
+        out.append(pick)
+        left.remove(pick)
+        t += pick.need
+    place = {j.id: i for i, j in enumerate(out)}
+    p_rank = {j.id: i for i, j in enumerate(jobs)}
+    urgent = frozenset(
+        m.id
+        for m in members
+        if any(p_rank[q.id] < p_rank[m.id] and place[q.id] > place[m.id] for q in members)
+    )
+    follow_ok = frozenset(
+        {j.id for j in jobs if _safe(j, members, 0.0, current)} | {out[0].id} if out else ()
+    )
+    by_id = {c.id: c for c in items}
+    return [by_id[j.id] for j in out], urgent, at_risk, follow_ok
+
+
+def ranked(  # noqa: PLR0917
+    campaigns: list[Campaign],
+    disabled: set[str],
+    now: datetime,
+    preferred: frozenset[str] | set[str] = frozenset(),
+    game_order: list[int] | tuple[int, ...] = (),
+    unlisted: str = "mine",
+    ignored: frozenset[str] | set[str] = frozenset(),
+    *,
+    order: str = "priority",  # "ending_soonest": the end date decides before the game rank
+    links: Mapping[str, str] | None = None,  # None: no link filters
+    refused: frozenset[str] | set[str] = frozenset(),  # campaigns whose claim Kick refused
+    current: str | None = None,
+) -> Ranking:
+    """The campaigns in the order they are tried, which ones must go first to finish, which are at
+    risk, where the follow scan may take a followed channel, and why campaigns were left out."""
+    rank = {gid: i for i, gid in enumerate(game_order)}
+    found: list[Campaign] = []
+    skipped: dict[str, str] = {}
+    for c in campaigns:
+        if not (
+            c.is_open
+            and c.id not in disabled
+            and c.category_id is not None
+            and (
+                c.starts_at is None or c.starts_at <= now
+            )  # Kick calls upcoming campaigns "active"
+            and (c.ends_at is None or c.ends_at > now)
+            and next_reward(c) is not None
+        ):
+            continue
+        if unlisted_skipped(c.category_id, rank, unlisted):
+            skipped[c.id] = "not in your priority list"
+        elif c.id in refused:
+            skipped[c.id] = "Kick refused its claim"
+        elif reason := link_reason(c, links):
+            skipped[c.id] = reason
+        elif next_reward(c, ignored) is None:
+            skipped[c.id] = "all remaining rewards are ignored"
+        else:
+            found.append(c)
+
+    def priority(c: Campaign) -> tuple:
+        return (
+            rank.get(c.category_id, len(rank)),
+            c.id not in preferred,
+            c.ends_at is None,
+            c.ends_at or now,
+        )
+
+    def soonest(c: Campaign) -> tuple:
+        return (
+            c.ends_at is None,
+            c.ends_at or now,
+            rank.get(c.category_id, len(rank)),
+            c.id not in preferred,
+        )
+
+    found.sort(key=soonest if order == "ending_soonest" else priority)
+    # Finishability first: an unfinishable campaign earns nothing, whatever its rank or star.
+    finishing = [c for c in found if can_finish(c, now, ignored)]
+    rest = [c for c in found if not can_finish(c, now, ignored)]
+    sequence, urgent, at_risk, follow_ok = _deadline_order(finishing, now, ignored, current)
+    return Ranking(
+        [*sequence, *rest],
+        urgent,
+        at_risk,
+        follow_ok | {c.id for c in rest},  # no deadline to keep in the unfinishable tier
+        skipped,
+    )
+
+
 def eligible(  # noqa: PLR0917
     campaigns: list[Campaign],
     disabled: set[str],
@@ -95,30 +334,25 @@ def eligible(  # noqa: PLR0917
     game_order: list[int] | tuple[int, ...] = (),
     unlisted: str = "mine",
     ignored: frozenset[str] | set[str] = frozenset(),
+    *,
+    order: str = "priority",
+    links: Mapping[str, str] | None = None,
+    refused: frozenset[str] | set[str] = frozenset(),
+    current: str | None = None,
 ) -> list[Campaign]:
-    rank = {gid: i for i, gid in enumerate(game_order)}
-    found = [
-        c
-        for c in campaigns
-        if c.is_open
-        and c.id not in disabled
-        and c.category_id is not None
-        and (c.starts_at is None or c.starts_at <= now)  # Kick calls upcoming campaigns "active"
-        and (c.ends_at is None or c.ends_at > now)
-        and next_reward(c, ignored) is not None
-        and not unlisted_skipped(c.category_id, rank, unlisted)
-    ]
-    # Finishability first: an unfinishable campaign earns nothing, whatever its rank or star.
-    return sorted(
-        found,
-        key=lambda c: (
-            not can_finish(c, now, ignored),
-            rank.get(c.category_id, len(rank)),
-            c.id not in preferred,
-            c.ends_at is None,
-            c.ends_at or now,
-        ),
-    )
+    return ranked(
+        campaigns,
+        disabled,
+        now,
+        preferred,
+        game_order,
+        unlisted,
+        ignored,
+        order=order,
+        links=links,
+        refused=refused,
+        current=current,
+    ).order
 
 
 def to_claim(
@@ -193,7 +427,7 @@ def candidate_order(  # noqa: PLR0917
             ),
             # a current extra keeps its slot, as in the followed pool
             # shortcut: capped and sorted, list channels past the third are never tried; upgrade
-            # with a rotating start like Miner._idle_next if long partner lists matter.
+            # with a rotating start like Miner._idle_cursor if long partner lists matter.
             key=lambda s: (s != key, -stack[s], s),
         )[:STACK_EXTRA]
     )
@@ -252,6 +486,9 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
     overrides: Mapping[str, str] = {},
     seen: dict[str, list[LiveChannel]] | None = None,
     current: Target | None = None,
+    order: str = "priority",
+    links: Mapping[str, str] | None = None,
+    refused: frozenset[str] | set[str] = frozenset(),
 ) -> Target | None:
     """`skipped` receives a short reason per campaign that was tried without a target.
 
@@ -261,17 +498,22 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
     and a failed lookup of it (any KickError) counts as its last known state, as the idle
     paths do, so one error or refusal does not move a working watch."""
     extras_refused = False  # Kick refused an optional lookup: no more of those in this pick
-    ordered = eligible(campaigns, disabled, now, preferred, game_order, unlisted, ignored)
-    if skipped is not None and unlisted == "skip":
-        kept = {c.id for c in ordered}
-        for campaign in eligible(campaigns, disabled, now, preferred):
-            if campaign.id not in kept:
-                skipped[campaign.id] = "not in your priority list"
-    if skipped is not None and ignored:
-        kept = {c.id for c in ordered}
-        for campaign in eligible(campaigns, disabled, now, preferred, game_order, unlisted):
-            if campaign.id not in kept:
-                skipped[campaign.id] = "all remaining rewards are ignored"
+    ranking = ranked(
+        campaigns,
+        disabled,
+        now,
+        preferred,
+        game_order,
+        unlisted,
+        ignored,
+        order=order,
+        links=links,
+        refused=refused,
+        current=current.campaign.id if current else None,
+    )
+    ordered = ranking.order
+    if skipped is not None:
+        skipped.update(ranking.skipped)
     infos: dict[str, ChannelInfo | None] = {}  # one lookup per slug per pick; None = failed
     listings: dict[int | None, list[LiveChannel]] = {}  # one category search per pick
 
@@ -288,25 +530,37 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
             fallback.campaign, now, ignored
         ):
             break
+        if fallback is not None and campaign.id not in ranking.follow_ok:
+            continue  # taking its followed channel would cost a campaign that must finish
         scan = fallback is not None  # only followed and picked channels, no skip reasons
         pick = (overrides.get(campaign.id) or "").lower()
         reward = next_reward(campaign, ignored)
         reason = "no live channel"
+        elsewhere = (
+            False  # a channel of its own list, or the owner's pick, is live in another category
+        )
         # "category:" keys are not slugs; Miner.cooldowns() hides them from the dashboard
         ckey = f"category:{campaign.category_id}"
-        if not campaign.channels and clock - failed.get(ckey, float("-inf")) < FAILED_COOLDOWN:
+        cooled = not campaign.channels and clock - failed.get(ckey, float("-inf")) < FAILED_COOLDOWN
+        # a refusal keeps the running watch, as for a refused channel lookup
+        keeps_watch = cooled and current is not None and current.campaign.id == campaign.id
+        if cooled and not keeps_watch:
             if skipped is not None and not scan:
                 skipped[campaign.id] = "Kick refused the channel search"
             continue
         try:
-            if campaign.channels:
+            if keeps_watch:
+                listing = []
+                reason = "Kick refused the channel search"  # shown if that channel is gone
+            elif campaign.channels:
                 listing = []
             elif campaign.category_id in listings:
                 listing = listings[campaign.category_id]
             else:
                 listing = await api.live_in_category(campaign.category_id)
                 listings[campaign.category_id] = listing
-            slugs = campaign.channels or [c.slug for c in listing]
+            slugs = [current.channel.slug] if keeps_watch else campaign.channels
+            slugs = slugs or [c.slug for c in listing]
         except KickError as error:
             if error.status in REFUSED:
                 failed[ckey] = clock  # the next pass skips this campaign instead of asking again
@@ -390,16 +644,31 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
                         if picked
                         else "a channel you follow is live in another campaign"
                     )
-                if scan or not fav or key in fav or picked or campaign.id in preferred:
+                if (
+                    scan
+                    or not fav
+                    or key in fav
+                    or picked
+                    or campaign.id in preferred
+                    or campaign.id in ranking.urgent
+                ):
                     return target
                 fallback = target
                 break
+            if (
+                info.is_live
+                and info.livestream_id
+                and (key == pick or (campaign.channels and key in listed))
+            ):
+                elsewhere = True
         if fallback is not None and fallback.campaign is campaign:
             continue
         if seen is not None:
             seen[campaign.id] = listed_rows(campaign, listing, infos)
         cooling = sum(1 for s in slugs if s.lower() in listed and is_cooling(s))
-        if reason == "no live channel" and listed and cooling == len(listed):
+        if reason in ("no live channel", "channel lookup failed") and elsewhere:
+            reason = f"its channels are live, but not in {campaign.category_name}"
+        elif reason == "no live channel" and listed and cooling == len(listed):
             reason = "live channels on cooldown"
         elif reason == "no live channel" and blocked_slugs and not listed:
             # category results are live by definition; a campaign's own list is not checked

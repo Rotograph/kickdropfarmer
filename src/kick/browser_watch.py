@@ -1,6 +1,7 @@
 import logging
 from asyncio import sleep
 from pathlib import Path
+from urllib.parse import quote
 
 from src.auth.desktop import ContainerDesktop, ProfileChromium
 from src.config import BROWSER_DIR
@@ -26,7 +27,7 @@ class BrowserWatch:
     async def run(self) -> None:
         async with self.desktop_factory() as desktop:
             while True:
-                url = f"https://kick.com/{self.channel.slug}"
+                url = f"https://kick.com/{quote(self.channel.slug, safe='')}"
                 async with self.browser_factory(
                     desktop.environment, self.profile, url, extra_args=ARGS
                 ) as browser:

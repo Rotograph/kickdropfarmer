@@ -111,3 +111,18 @@ async def test_restarts_after_process_exit(tmp_path, monkeypatch):
 
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_the_channel_url_quotes_the_slug(tmp_path):
+    calls = []
+    watch = BrowserWatch(
+        ChannelInfo("../x?y#z", 1, 2, True, [7]),
+        desktop_factory=FakeDesktop,
+        browser_factory=browser_factory(calls),
+        profile=tmp_path,
+    )
+    task = asyncio.create_task(watch.run())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert calls[0][0] == "https://kick.com/..%2Fx%3Fy%23z"

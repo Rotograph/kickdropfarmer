@@ -14,7 +14,7 @@
     <script src="/static/login.js?v=__APP_VERSION__" defer></script>
     <script src="/static/app.js?v=__APP_VERSION__" defer></script>
 </head>
-<body>
+<body class="app">
     <a class="skip" href="#content">Skip to content</a>
     <header class="top">
         <div class="top-inner">
@@ -198,9 +198,25 @@
         <div id="page-settings" class="page-body" data-title="Settings" hidden>
             <h2 class="section-title">Settings</h2>
         <div id="settings-groups">
+            <div id="mining" class="card settings-group">
+                <h3 id="mining-title">What to mine</h3>
+                <p class="muted">Campaigns that can still finish always come first, whatever the order below. Both orders move a campaign ahead when waiting would make it miss its end date.</p>
+                <fieldset class="radios">
+                    <legend>Games</legend>
+                    <label><input type="radio" name="unlisted" value="mine"> All games, those not on the list after it</label>
+                    <label><input type="radio" name="unlisted" value="skip"> Only the games on my list</label>
+                </fieldset>
+                <fieldset class="radios">
+                    <legend>Order</legend>
+                    <label><input type="radio" name="mining-order" value="priority"> My priority order</label>
+                    <label><input type="radio" name="mining-order" value="ending_soonest"> Ending soonest first</label>
+                </fieldset>
+                <label class="switch"><input id="mine-unlinked" type="checkbox" role="switch"><span>Also mine sponsors marked not linked</span></label>
+                <p id="mining-status" class="muted" role="status"></p>
+            </div>
             <div id="priority" class="card settings-group">
                 <h3 id="priority-title">Mining priority</h3>
-                <p class="muted">Campaigns that can still finish come first. Then the miner works through the games from the top; within a game it still follows stars, then the campaign that ends soonest.</p>
+                <p class="muted">Campaigns that can still finish come first. Then the miner works through the games from the top; within a game it still follows stars, then the campaign that ends soonest. With "Ending soonest first" in What to mine, end time comes before this list.</p>
                 <ol id="priority-list" class="priority" aria-labelledby="priority-title"></ol>
                 <p id="priority-empty" class="muted" hidden>No games listed: every campaign is mined by end time.</p>
                 <div class="add-game">
@@ -208,11 +224,6 @@
                     <select id="priority-add"></select>
                     <button id="priority-add-btn" type="button" class="secondary">Add</button>
                 </div>
-                <fieldset class="radios">
-                    <legend>Games not on the list</legend>
-                    <label><input type="radio" name="unlisted" value="mine"> Mine them after the list</label>
-                    <label><input type="radio" name="unlisted" value="skip"> Do not mine them</label>
-                </fieldset>
                 <p id="priority-status" class="muted" role="status"></p>
             </div>
             <div id="cases" class="card settings-group">
@@ -222,17 +233,21 @@
                 <p id="cases-status" class="muted" role="status"></p>
             </div>
             <div id="idle" class="card settings-group">
-                <h3 id="idle-title">Idle watch</h3>
-                <p class="muted">When there is nothing to mine, the miner watches the first live channel on this list, or a followed channel when the list is empty. When a daily reward still needs watch time and nothing on the list or your follows is live, a live channel from a campaign's category is watched until the daily minutes are met. A campaign that can be mined always takes over. Blocked channels are skipped.</p>
+                <h3 id="idle-title">Followed channels</h3>
+                <p class="muted">When there is nothing to mine, the miner watches the first live channel of the ranked list, then of your other followed channels: those that earn channel points first, then those not read yet, then flat ones, each group by name. A channel you rank is always checked ahead of every unranked follow. Each pass asks Kick about at most 10 channels: the top five ranked every time, the rest on a rotating window. When a daily reward still needs watch time and nothing on the list or your follows is live, a live channel from a campaign's category is watched until the daily minutes are met. A campaign that can be mined always takes over. Blocked channels are skipped.</p>
                 <label class="switch"><input id="idle-on" type="checkbox" role="switch"><span>Watch a channel when there is nothing to mine</span></label>
-                <ul id="idle-list" class="priority" aria-labelledby="idle-title"></ul>
-                <p id="idle-empty" class="muted">No channels listed: followed channels are used.</p>
+                <h4 id="idle-ranked-title">Ranked</h4>
+                <ol id="idle-list" class="priority" aria-labelledby="idle-ranked-title"></ol>
+                <p id="idle-empty" class="muted">No channels ranked: followed channels are used, earning ones first, then unknown, then flat, then by name.</p>
                 <form id="idle-form" class="add-game">
                     <label for="idle-add">Channel name or link</label>
                     <input id="idle-add" type="text" name="channel" autocomplete="off" spellcheck="false" autocapitalize="off">
                     <button id="idle-add-btn" type="submit" class="secondary">Add</button>
                 </form>
                 <p id="idle-status" class="muted" role="status"></p>
+                <h4 id="followed-title">Followed, not ranked</h4>
+                <ul id="followed-list" class="priority" aria-labelledby="followed-title"></ul>
+                <p id="followed-empty" class="muted">No other followed channels.</p>
             </div>
             <div id="discord" class="card settings-group">
                 <h3 id="discord-title">Discord notifications</h3>
@@ -247,12 +262,23 @@
                         <button id="discord-remove" type="button" class="secondary">Remove webhook</button>
                     </div>
                 </form>
+                <p id="discord-mention-hint" class="muted"></p>
+                <form id="discord-mention-form" class="auth-form">
+                    <label for="discord-mention">Mention (optional)</label>
+                    <input id="discord-mention" class="token-input" name="discord-mention" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="32" placeholder="123456789012345678" aria-describedby="discord-mention-help">
+                    <p id="discord-mention-help" class="muted">Discord user id, or &amp; and a role id (a copied &lt;@id&gt; works too). It is pinged for sign-in, account link and at risk messages only. Leave it empty and save to remove it.</p>
+                    <div class="actions">
+                        <button id="discord-mention-save" type="submit" class="secondary">Save mention</button>
+                    </div>
+                </form>
                 <fieldset class="events">
                     <legend>Send a message when</legend>
                     <label class="switch"><input type="checkbox" role="switch" data-event="claimed"><span>A reward is claimed</span></label>
                     <label class="switch"><input type="checkbox" role="switch" data-event="needs_link"><span>A claim needs an account link</span></label>
                     <label class="switch"><input type="checkbox" role="switch" data-event="signed_out"><span>The Kick session needs a new sign-in</span></label>
                     <label class="switch"><input type="checkbox" role="switch" data-event="wont_finish"><span>A campaign will not finish in time</span></label>
+                    <label class="switch"><input type="checkbox" role="switch" data-event="at_risk"><span>A campaign is at risk of missing its end</span></label>
+                    <label class="switch"><input type="checkbox" role="switch" data-event="kick_trouble"><span>Kick has not answered for a long time</span></label>
                     <label class="switch"><input type="checkbox" role="switch" data-event="new_campaign"><span>A new campaign appears</span></label>
                     <label class="switch"><input type="checkbox" role="switch" data-event="watching"><span>Now watching (each new channel)</span></label>
                 </fieldset>
@@ -359,7 +385,7 @@
             </section>
             <section class="card" aria-labelledby="help-idle">
                 <h3 id="help-idle">Idle watch</h3>
-                <p>When there is nothing to mine, the miner can keep one viewer connection on a live channel, so watch time still counts for Kick's daily reward and may count for the watch streak. It uses the Idle watch list in Settings (every listed channel is tried, in order), or your followed channels when the list is empty (at most 10 per refresh, each refresh going on where the last one stopped). When a daily reward still needs watch time and nothing on the list or your follows is live, a live channel from a campaign's category is watched until the daily minutes are met. The miner reads the minutes still needed from Kick's daily reward with Open cases automatically on, searches one category per refresh and stays on that channel while it is live; the health line on Main shows Daily reward: N min left. If Kick refuses a lookup (403 or 429), the running idle watch stays on its channel. A viewer connection that ends starts again at the next pass once per stream, later ones at the next refresh. A new session restarts it at once; a session the daily check renewed restarts it at the next pass. A campaign that becomes watchable replaces it at the next refresh, within 5 minutes. Switch it off in Settings.</p>
+                <p>When there is nothing to mine, the miner can keep one viewer connection on a live channel, so watch time still counts for Kick's daily reward and may count for the watch streak. It uses the ranked channels of Followed channels in Settings in order, then your other followed channels: those that earn channel points first, then those not read yet, then flat ones, each group by name. Each refresh asks Kick about at most 10 channels: the top five ranked channels every time, the rest in windows that move on. When a case still needs watch time and nothing on the list or your follows is live, a live channel from a campaign's category is watched until the case minutes are met. The miner reads every open case with Open cases automatically on: a daily case always counts, any other case only after its progress has risen during a watch. It searches one category per refresh and stays on that channel while it is live; the health line on Main shows the open cases and the case that needs minutes as Case name: N min left. A case that does not move for 45 minutes on that channel moves the miner to another one; a case that is not daily and stays flat twice is left until it moves again. If Kick refuses a lookup (403 or 429), the running idle watch stays on its channel. A viewer connection that ends starts again at the next pass once per stream, later ones at the next refresh. A new session restarts it at once; a session the daily check renewed restarts it at the next pass. A campaign that becomes watchable replaces it at the next refresh, within 5 minutes. Switch it off in Settings.</p>
             </section>
             <section class="card" aria-labelledby="help-cases">
                 <h3 id="help-cases">Reward cases</h3>
@@ -367,7 +393,7 @@
             </section>
             <section class="card" aria-labelledby="help-priority">
                 <h3 id="help-priority">Choosing what is mined first</h3>
-                <p>Mining priority in Settings is an ordered list of games. The miner works in this order: campaigns whose next reward can still finish before the campaign ends (with a 5 minute grace) first, then the first listed game that has a live channel, then starred campaigns, then the one that ends soonest. The Mining queue on Main shows this order, and the Can finish filter on Inventory lists the campaigns that can finish. Games not on the list are mined after it, or never if you choose Do not mine them (an empty list never blocks anything). Each change is saved at once and applies at the next check, within two minutes. Listed games show their rank on the Inventory cards. The Channel field on an Inventory card names a channel (or a kick.com link) to try first for that campaign. It is used only when the channel is on the campaign's own channel list (a campaign without a list accepts any channel in its category) and is not blocked; the card says when it is not used. If the channel is offline, the usual order applies. The Channels panel on Main lists the live channels of the current campaign; Watch on a row sets the same pick, the chip says Auto, Your pick or Pick not used, and Back to auto clears it. The list is as of the last pick, about every 5 minutes.</p>
+                <p>Mining priority in Settings is an ordered list of games. The miner works in this order: campaigns whose next reward can still finish before the campaign ends (with a 5 minute grace) first, then the first listed game that has a live channel, then starred campaigns, then the one that ends soonest. Ending soonest first in What to mine puts end time before the list. In both orders a lower campaign is mined first when waiting would make it miss its end and going first costs the higher campaigns nothing they need; the queue marks it Ends soon. A campaign that cannot fit behind a higher one is marked At risk, and Discord can say why. Sponsor campaigns whose account is not linked are skipped unless Also mine sponsors marked not linked is on. The Mining queue on Main shows this order, and the Can finish filter on Inventory lists the campaigns that can finish. Games not on the list are mined after it, or never if you choose Do not mine them (an empty list never blocks anything). Each change is saved at once and applies at the next check, within two minutes. Listed games show their rank on the Inventory cards. The Channel field on an Inventory card names a channel (or a kick.com link) to try first for that campaign. It is used only when the channel is on the campaign's own channel list (a campaign without a list accepts any channel in its category) and is not blocked; the card says when it is not used. If the channel is offline, the usual order applies. The Channels panel on Main lists the live channels of the current campaign; Watch on a row sets the same pick, the chip says Auto, Your pick or Pick not used, and Back to auto clears it. The list is as of the last pick, about every 5 minutes.</p>
             </section>
             <section class="card" aria-labelledby="help-block">
                 <h3 id="help-block">Blocking channels</h3>
@@ -422,6 +448,6 @@ docker compose up -d</pre>
             </section>
         </div>
     </main>
-    <footer class="foot"><p id="version" class="muted"></p></footer>
+    <footer class="foot muted"><span id="version"></span><a href="https://github.com/Rotograph/kickdropfarmer" target="_blank" rel="noopener noreferrer" aria-label="Source code on GitHub (opens in new tab)">Source on GitHub</a></footer>
 </body>
 </html>

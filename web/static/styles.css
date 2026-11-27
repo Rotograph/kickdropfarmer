@@ -272,6 +272,7 @@ p.stats { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; 
 .claimed-mark { display: inline-flex; align-items: center; gap: 4px; color: var(--accent-text); font-size: .8125rem; font-weight: 600; }
 .campaign-foot { margin-top: auto; display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; padding-top: 12px; border-top: 1px solid var(--line); }
 .claim-count { margin-bottom: -6px; font-size: .8125rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.link-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .campaign-actions { display: flex; align-items: center; gap: 8px; }
 .campaign .button { align-self: flex-start; }
 .switch { display: flex; align-items: center; gap: 10px; min-height: 44px; cursor: pointer; font-size: .9375rem; }
@@ -392,7 +393,11 @@ button.small { min-height: 32px; padding: 2px 14px; font-size: .875rem; }
 .queue-next { overflow-wrap: anywhere; }
 .queue-body .bar { height: 6px; }
 .queue-body p { font-size: .875rem; }
-.foot { max-width: 1180px; margin: 0 auto; padding: 0 16px 32px; font-size: .8125rem; }
+/* The footer sits at the bottom of the window when a page is shorter than it. */
+.app { display: flex; flex-direction: column; }
+.app > .page, .app > .foot { width: 100%; }
+.foot { max-width: 1180px; margin: auto auto 0; padding: 0 16px 32px; font-size: .8125rem; display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.foot a { color: inherit; }
 
 /* Log */
 #log {
@@ -405,7 +410,7 @@ button.small { min-height: 32px; padding: 2px 14px; font-size: .875rem; }
 #log span.bad { background: rgba(255, 143, 132, .12); color: var(--bad); }
 #log-status { margin: -4px 0 12px; }
 /* Empty live regions stay in the accessibility tree (so their first text is announced) but take no space. */
-#log-status:empty, #history-status:empty, #blocked-status:empty, #ignored-status:empty, #idle-status:empty, #priority-status:empty,
+#log-status:empty, #history-status:empty, #blocked-status:empty, #ignored-status:empty, #idle-status:empty, #priority-status:empty, #mining-status:empty,
 .skip-note:empty, #login p[role]:empty { position: absolute; margin: 0; padding: 0; }
 /* Log controls: heading, level filter and tools on one row; in a narrow column the tools wrap to a second line. */
 .log-head { gap: 8px 12px; margin-bottom: 12px; }

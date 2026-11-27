@@ -359,6 +359,29 @@ async def test_window_finish_requests_normal_close_only_for_owned_pid(tmp_path):
     assert browser.window_command.await_count == 2
 
 
+async def test_a_hung_xdotool_is_a_browser_close_error_and_is_stopped(
+    tmp_path, monkeypatch, killpg_calls
+):
+    process = SimpleNamespace(pid=4242, returncode=None)
+
+    async def communicate():
+        raise TimeoutError  # what wait_for raises when xdotool never answers
+
+    async def wait():
+        process.returncode = -15
+
+    process.communicate, process.wait = communicate, wait
+
+    async def spawn(*args, **kwargs):
+        return process
+
+    monkeypatch.setattr(desktop_module.asyncio, "create_subprocess_exec", spawn)
+    browser = ProfileChromium({"DISPLAY": ":owned"}, tmp_path, "https://kick.com/")
+    with pytest.raises(SessionError, match="BROWSER_CLOSE"):
+        await browser.window_command("search")
+    assert process.returncode == -15 and killpg_calls[0][0] == 4242
+
+
 @pytest.mark.parametrize(
     "data",
     [None, [], {}, {"processInfo": None}, {"processInfo": [{"type": "browser", "id": 999}]}],

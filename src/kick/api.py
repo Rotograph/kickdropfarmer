@@ -1,4 +1,5 @@
 import json
+import logging
 from dataclasses import dataclass
 from urllib.parse import quote
 
@@ -18,9 +19,12 @@ from src.kick.models import (
     parse_channel,
     parse_followed,
     parse_livestreams,
+    parse_points,
     parse_stream_thumbnail,
 )
 
+
+log = logging.getLogger(__name__)
 
 WEB = "https://web.kick.com/api/v1"
 # from GrubDrops wswatch.go
@@ -28,6 +32,9 @@ VIEWER_TOKEN_URL = "https://websockets.kick.com/viewer/v1/token"
 
 # kick-api crate 0.1.9 live_chat.rs; route answers 401 without auth
 FOLLOWED_URL = "https://kick.com/api/v2/channels/followed"
+
+# Baillora/Kick_Channel_Points_Miner; answers 401 without a session, reply shape unverified
+POINTS_URL = "https://kick.com/api/v2/channels/{}/points"
 
 # Kick's web client sends this on every call (Kick web JS); only the
 # gamification calls add it, the drops calls work without.
@@ -45,6 +52,8 @@ class ClaimResult:
 class KickAPI:
     def __init__(self, http: KickHTTP):
         self.http = http
+        self._followed_logged = False
+        self._points_logged = False
 
     async def campaigns(self) -> list[Campaign]:
         return parse_campaigns(await self.http.get_json(f"{WEB}/drops/campaigns"))
@@ -90,18 +99,42 @@ class KickAPI:
 
     async def channel(self, slug: str) -> ChannelInfo:
         return parse_channel(
-            slug, await self.http.get_json(f"https://kick.com/api/v2/channels/{slug}")
+            slug,
+            await self.http.get_json(f"https://kick.com/api/v2/channels/{quote(slug, safe='')}"),
         )
 
     async def stream_thumbnail(self, slug: str) -> str:
         # The channel route's stream.kick.com thumbnail answers 403; this one loads.
         return parse_stream_thumbnail(
-            await self.http.get_json(f"https://kick.com/api/v2/channels/{slug}/livestream")
+            await self.http.get_json(
+                f"https://kick.com/api/v2/channels/{quote(slug, safe='')}/livestream"
+            )
         )
 
-    async def followed(self) -> set[str]:
+    async def followed(self) -> dict[str, bool | None]:
         # Limit: the cursor parameter is unknown, so only the first page is read; upgrade once it is verified.
-        return parse_followed(await self.http.get_json(FOLLOWED_URL, auth=True))
+        payload = await self.http.get_json(FOLLOWED_URL, auth=True)
+        if not self._followed_logged:  # key names only, to learn whether Kick sends a live flag
+            channels = _dict(payload).get("channels")
+            keys = (
+                {k for c in channels if isinstance(c, dict) for k in c}
+                if isinstance(channels, list)
+                else set()
+            )
+            if keys:
+                self._followed_logged = True
+                log.info("Followed reply fields: %s", ", ".join(sorted(map(str, keys))))
+        return parse_followed(payload)
+
+    async def points(self, slug: str) -> int | None:
+        payload = await self.http.get_json(POINTS_URL.format(quote(slug, safe="")), auth=True)
+        if not self._points_logged:  # key names only, to learn the reply shape
+            top = _dict(payload)
+            keys = {*top, *_dict(top.get("data"))}
+            if keys:
+                self._points_logged = True
+                log.info("Points reply fields: %s", ", ".join(sorted(map(str, keys))))
+        return parse_points(payload)
 
     async def live_in_category(self, category_id: int, limit: int = 24) -> list[LiveChannel]:
         url = f"{WEB}/livestreams?limit={limit}&sort=viewer_count_desc&category_id={category_id}"

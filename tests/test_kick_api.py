@@ -106,8 +106,21 @@ async def test_followed_reads_first_page_with_auth():
             seen.append((url, auth))
             return {"channels": [{"channel_slug": "a"}]}
 
-    assert await KickAPI(HTTP({})).followed() == {"a"}
+    assert await KickAPI(HTTP({})).followed() == {"a": None}
     assert seen == [("https://kick.com/api/v2/channels/followed", True)]
+
+
+async def test_followed_fields_logged_once(caplog):
+    class HTTP(FakeHTTP):
+        async def get_json(self, url, *, auth=False):
+            return {"channels": [{"channel_slug": "a", "is_live": True, "secret_value": 1}]}
+
+    api = KickAPI(HTTP({}))
+    with caplog.at_level("INFO", logger="src.kick.api"):
+        assert await api.followed() == {"a": True}
+        await api.followed()
+    lines = [r.getMessage() for r in caplog.records if "Followed reply fields" in r.getMessage()]
+    assert lines == ["Followed reply fields: channel_slug, is_live, secret_value"]
 
 
 CHALLENGES = "https://web.kick.com/api/v1/gamification/challenges"
@@ -136,6 +149,15 @@ async def test_claim_challenge_keeps_an_id_inside_its_path_segment():
     assert (await KickAPI(http).claim_challenge("a/../b?x")).text == "see kick.com"
 
 
+async def test_channel_slug_stays_inside_its_path_segment():
+    base = "https://kick.com/api/v2/channels/a%2Fb%3Fx%3D1"
+    http = FakeHTTP({base: {}})
+    api = KickAPI(http)
+    await api.channel("a/b?x=1")
+    await api.stream_thumbnail("a/b?x=1")
+    assert [url for url, _, _ in http.gets] == [base, f"{base}/livestream"]
+
+
 @pytest.mark.parametrize(
     "reply", [{"message": "already claimed"}, {"data": None}, {"data": {}}, "<html>", None]
 )
@@ -151,3 +173,23 @@ async def test_challenge_errors_propagate(error):
         await KickAPI(http).challenges()
     with pytest.raises(type(error)):
         await KickAPI(http).claim_challenge("c")
+
+
+async def test_points_reads_the_channel_route_with_auth_and_logs_field_names_once(caplog):
+    # channel_points.json is invented: the route needs a session, so no real reply was recorded.
+    reply = json.loads((FIX / "channel_points.json").read_text())
+    url = "https://kick.com/api/v2/channels/a%2Fb/points"
+    http = FakeHTTP({url: reply})
+    api = KickAPI(http)
+    with caplog.at_level("INFO", logger="src.kick.api"):
+        assert await api.points("a/b") == 1250
+        assert await api.points("a/b") == 1250
+    assert http.gets == [(url, True, None)] * 2
+    lines = [r.getMessage() for r in caplog.records if "Points reply fields" in r.getMessage()]
+    assert lines == ["Points reply fields: data, enabled, points"]  # key names, never values
+    assert "1250" not in caplog.text
+
+
+async def test_points_unknown_reply_is_none():
+    http = FakeHTTP({"https://kick.com/api/v2/channels/a/points": {"data": None}})
+    assert await KickAPI(http).points("a") is None

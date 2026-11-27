@@ -1,13 +1,13 @@
 import asyncio
 import json
 import math
-import os
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import aiohttp
-from yarl import URL
+
+from src.config import write_json
 
 
 class SessionError(Exception):
@@ -108,14 +108,7 @@ class SessionStore:
 
     def save(self, cookies: list[dict]) -> None:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.unlink(missing_ok=True)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(cookies, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, self.path)
+        write_json(self.path, cookies)
         self._cookies = cookies
 
     def clear(self) -> None:
@@ -148,18 +141,19 @@ async def cdp_command(  # noqa: C901
                 raise SessionError("BROWSER_START")
             # Only talk to the loopback browser this process started.
             try:
-                url = URL(endpoint)
+                url = urlsplit(endpoint)
+                port = url.port  # raises ValueError for a bad or out-of-range port
             except ValueError:
                 raise SessionError("BROWSER_OWNER") from None
             if (
                 url.scheme != "ws"
-                or url.host != "127.0.0.1"
-                or url.user is not None
+                or url.hostname != "127.0.0.1"
+                or url.username is not None
                 or url.password is not None
-                or url.explicit_port is None
+                or port is None
             ):
                 raise SessionError("BROWSER_OWNER")
-            async with http.ws_connect(url) as socket:
+            async with http.ws_connect(endpoint) as socket:
                 await socket.send_json({"id": 1, "method": method, "params": params or {}})
                 async for message in socket:
                     data = message.json()
