@@ -228,7 +228,7 @@ def listed_rows(
                 # the same test as the pick: live in another category is not watchable
                 bool(info.is_live and info.livestream_id)
                 and campaign.category_id in info.category_ids,
-                info.thumbnail,
+                # no picture: the channel API's stream.kick.com thumbnail is blocked by Kick
             )
         )
     return rows

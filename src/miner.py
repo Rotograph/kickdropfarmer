@@ -502,7 +502,7 @@ class Miner:
                 ("May also count for", ", ".join(escape(n) for n in also)),
             ],
             url=f"https://kick.com/{quote(channel.slug)}",
-            image=self.thumbnail or channel.thumbnail,
+            image=self.thumbnail,  # the channel API's stream.kick.com one is blocked by Kick
         )
 
     def _announce_finish(self) -> None:
@@ -751,13 +751,17 @@ class Miner:
         return True
 
     @staticmethod
-    def _channel_rows(target: Target, seen: dict[str, list[LiveChannel]]) -> list[LiveChannel]:
-        """The pick's list, with the target first when it is not in it (a followed extra)."""
+    def _channel_rows(
+        target: Target, seen: dict[str, list[LiveChannel]], thumbnail: str
+    ) -> list[LiveChannel]:
+        """The pick's list, with the target first when it is not in it (a followed or stack
+        extra, or a pick). That row gets `thumbnail`, the livestream route's: the channel API's
+        stream.kick.com one is blocked by Kick and would hide the hero picture."""
         rows = seen.get(target.campaign.id, [])
         info = target.channel
         if any(c.slug.lower() == info.slug.lower() for c in rows):
             return rows
-        return [LiveChannel(info.slug, info.viewers, info.title, True, info.thumbnail), *rows]
+        return [LiveChannel(info.slug, info.viewers, info.title, True, thumbnail), *rows]
 
     def queue(self) -> list[Campaign]:
         """The campaigns in the order `_select_and_watch` tries them."""
@@ -837,7 +841,10 @@ class Miner:
             except KickError as error:  # AuthError too: an optional picture never ends the session
                 log.debug("Stream thumbnail failed: %s", type(error).__name__)
             self._announce_watching(target, also)
-        self.channels, self.channels_at = self._channel_rows(target, seen), self.now()
+        self.channels, self.channels_at = (
+            self._channel_rows(target, seen, self.thumbnail),
+            self.now(),
+        )
         self._set("watching")
         await self._poll_watch()
 

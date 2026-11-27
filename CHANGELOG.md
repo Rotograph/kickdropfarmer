@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.7.1
+
+### Dashboard
+- The Main stream thumbnail shows again when the watched channel is not among the category's most watched (a followed channel, your pick or a channel from another campaign's list) or belongs to a campaign with its own channel list. Those Channels rows used the channel API's stream.kick.com picture, which Kick blocks, ahead of the working one. That picture is no longer used anywhere: without the working one the hero shows its placeholder and the Discord "Now watching" message has no image.
+
 ## 2.7.0
 
 ### Mining

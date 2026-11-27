@@ -2269,6 +2269,54 @@ async def test_the_watching_line_says_why_the_channel_was_chosen(tmp_path, caplo
     assert lines == ["Watching a for c1", "Watching b for c1 (your pick)"]
 
 
+async def test_a_watched_channel_outside_the_list_shows_the_working_thumbnail(tmp_path):
+    # A followed extra is not in the category list; its added Channels row must not carry the
+    # channel API's stream.kick.com thumbnail, which Kick blocks, ahead of the working one.
+    from types import SimpleNamespace
+
+    blocked = "https://stream.kick.com/thumbnails/livestream/1/thumb0/video_thumbnail/thumb0.jpg"
+    works = "https://images.kick.com/video_thumbnails/x/720.webp"
+    channels = {"a": ChannelInfo("a", 1, 2, True, [7], thumbnail=blocked)}
+    api = FakeAPI([camp("c1", channels=())], channels)  # category-wide, empty listing
+    api.thumbs["a"] = works
+    miner = build(tmp_path, api)
+    login = SimpleNamespace(status=lambda: {})
+    async with running(miner):
+        await until(lambda: miner.state == "watching" and miner.channels)
+        assert [c.thumbnail for c in miner.channels if c.slug == "a"] == [works]
+        assert snapshot(miner, login, LogBuffer())["target"]["thumbnail"] == works
+
+
+@pytest.mark.parametrize(
+    ("listed", "fetched", "hero"),
+    [
+        (("a",), "https://images.kick.com/video_thumbnails/x/720.webp", "images"),  # own list
+        ((), KickError(500), ""),  # outside the list, the livestream route failed
+        (("a",), "", ""),  # own list, the livestream route had no picture
+    ],
+)
+async def test_the_channel_apis_blocked_thumbnail_never_reaches_the_hero_or_discord(
+    tmp_path, listed, fetched, hero
+):
+    from types import SimpleNamespace
+
+    blocked = "https://stream.kick.com/thumbnails/livestream/1/thumb0/video_thumbnail/thumb0.jpg"
+    channels = {"a": ChannelInfo("a", 1, 2, True, [7], thumbnail=blocked)}
+    api = FakeAPI([camp("c1", channels=listed)], channels)
+    api.thumbs["a"] = fetched
+    miner = build(tmp_path, api)
+    miner.settings.discord_events["watching"] = True
+    images = []
+    miner.discord.notify = lambda event, text, key="", **kw: images.append(kw.get("image"))
+    login = SimpleNamespace(status=lambda: {})
+    async with running(miner):
+        await until(lambda: miner.state == "watching" and miner.channels)
+        shown = snapshot(miner, login, LogBuffer())["target"]["thumbnail"]
+        rows = [c.thumbnail for c in miner.channels]
+    assert blocked not in rows and blocked not in images
+    assert (shown.split("//")[-1].split(".")[0] if shown else "") == hero
+
+
 async def test_a_new_watch_reads_the_stream_thumbnail_once(tmp_path):
     # The channel API's stream.kick.com thumbnail answers 403; the livestream route's loads.
     api = FakeAPI([camp("c1", channels=("a",))])
@@ -2345,7 +2393,8 @@ async def test_the_target_is_always_in_its_own_list(tmp_path):
         await until(lambda: miner.state == "watching")
         assert miner.target.channel.slug == "a"
         assert [c.slug for c in miner.channels] == ["a", "top"]
-        assert miner.channels[0] == LiveChannel("a", 12, "Mine", True, "https://x/a.webp")
+        # the livestream route's thumbnail (none in this fake), not the channel API's
+        assert miner.channels[0] == LiveChannel("a", 12, "Mine", True, "")
 
 
 async def test_channels_are_emptied_when_idle(tmp_path):

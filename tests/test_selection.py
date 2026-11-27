@@ -919,7 +919,7 @@ async def test_pick_target_seen_for_an_own_list_marks_unlooked_slugs():
     assert (await pick_target([c], set(), api, {}, NOW, 0.0, seen=seen)).channel.slug == "good"
     assert seen["a"] == [
         LiveChannel("off", None, "", False),
-        LiveChannel("good", 50, "Title", True, "https://x/g.webp"),
+        LiveChannel("good", 50, "Title", True),  # no blocked channel API picture
         LiveChannel("later", None, "", None),
     ]
 

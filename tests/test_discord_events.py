@@ -310,7 +310,7 @@ async def test_watching_event_once_per_stream(tmp_path):
     embed = miner.discord.session.posts[0][1]["embeds"][0]
     assert embed["title"] == "Now watching" and embed["description"] == r"A\*: Title"
     assert embed["url"] == "https://kick.com/a"
-    assert embed["image"] == {"url": "https://stream.kick.com/t.jpg"}
+    assert "image" not in embed  # the channel API's stream.kick.com picture is blocked by Kick
     assert {f["name"]: f["value"] for f in embed["fields"]} == {
         "Game": "G",
         "Campaign": "c1",

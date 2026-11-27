@@ -56,13 +56,12 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
     if watched is not None and watched not in shown:
         shown = [*shown[:-1], watched]  # the cap never drops the watched row
     # The list's and the livestream route's images.kick.com thumbnails load; the channel API's
-    # stream.kick.com one answers 403 or is null, so it comes last.
+    # stream.kick.com one answers 403 and is blocked by Chrome, so it is not used.
     thumbnail = ""
     if target is not None:
         thumbnail = (
             next((c.thumbnail for c in miner.channels if c.slug.lower() == watching), "")
             or miner.thumbnail
-            or target.channel.thumbnail
         )
     claim = miner.claims[0] if miner.claims else None
     return {

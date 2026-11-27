@@ -780,10 +780,8 @@ def test_snapshot_hero_thumbnail_falls_back_to_the_list(fake_miner, fake_login):
     assert snapshot(fake_miner, fake_login, LogBuffer())["target"]["thumbnail"] == (
         "https://x/list.webp"
     )
-    fake_miner.channels = []  # a followed extra is not in the list: the channel's own is all there is
-    assert snapshot(fake_miner, fake_login, LogBuffer())["target"]["thumbnail"] == (
-        "https://x/own.webp"
-    )
+    fake_miner.channels = []  # without the livestream route's picture: none, never the blocked one
+    assert snapshot(fake_miner, fake_login, LogBuffer())["target"]["thumbnail"] == ""
     fake_miner.thumbnail = "https://x/stream.webp"  # read from the livestream route at the watch
     assert snapshot(fake_miner, fake_login, LogBuffer())["target"]["thumbnail"] == (
         "https://x/stream.webp"
