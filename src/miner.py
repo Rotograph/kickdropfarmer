@@ -72,6 +72,15 @@ def idle_text(reasons: set[str]) -> str:
     return idle
 
 
+def kick_answer(error: KickError) -> str:
+    """What Kick answered, for a log line (never the body)."""
+    if not error.status:  # KickHTTP uses 0 for a network failure after its retries
+        return "network error"
+    if error.status < 300:
+        return f"HTTP {error.status}, not JSON"
+    return f"HTTP {error.status}"
+
+
 class Miner:
     def __init__(  # noqa: PLR0915
         self,
@@ -862,14 +871,10 @@ class Miner:
                     raise
                 except KickError as error:
                     # The regular poll asks again; a failed side check must not start a backoff.
-                    log.warning("Liveness check failed: %s", type(error).__name__)
+                    log.warning("Liveness check failed: %s", kick_answer(error))
                     reason = None
                 if reason is not None:
-                    if reason == "offline":
-                        log.info(
-                            "%s went offline, picking the next channel", self.target.channel.slug
-                        )
-                    await self._stop_watch()
+                    await self._leave(reason)
                     return
             if now < next_poll and not (woken and not lost):
                 continue  # not poll time: a lost connection never counts as a poll
@@ -888,10 +893,10 @@ class Miner:
                 # The pick keeps a watched channel through a failed lookup, so a raise here
                 # would repeat every pass and the stall checks below, which end a dead watch,
                 # would never run.
-                log.warning("Channel check failed: %s", type(error).__name__)
+                log.warning("Channel check failed: %s", kick_answer(error))
                 reason = None
             if reason is not None:
-                await self._stop_watch()
+                await self._leave(reason)
                 return
             slug = self.target.channel.slug
             reward = self._reward()
@@ -1105,8 +1110,24 @@ class Miner:
             else None
         )
 
+    async def _leave(self, reason: str) -> None:
+        """Stop a watch that _invalid_reason turned down, saying why in the log."""
+        slug = self.target.channel.slug
+        if reason == "offline":  # also a restarted stream: the old livestream id is gone
+            log.info("%s went offline, picking the next channel", slug)
+        elif reason == "category":
+            log.info("%s changed category, picking the next channel", slug)
+        else:  # also every finished tier, after which the same channel may be picked again
+            log.info(
+                "%s: %s is done or no longer available, picking again",
+                slug,
+                self.target.reward.name,
+            )
+        await self._stop_watch()
+
     async def _invalid_reason(self) -> str | None:
-        """None while the target is still worth watching; "offline" when the stream ended or changed."""
+        """None while the target is still worth watching; else "offline" (stream ended or
+        restarted), "category" or "campaign" (reward done, claimed, or campaign gone)."""
         target = self.target
         info = await self.api.channel(target.channel.slug)
         if not info.is_live or info.livestream_id != target.channel.livestream_id:

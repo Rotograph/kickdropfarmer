@@ -3910,6 +3910,72 @@ async def test_a_watched_channel_whose_lookup_keeps_failing_is_left_after_the_st
 
 
 @pytest.mark.parametrize(
+    ("status", "text"),
+    [(0, "network error"), (200, "HTTP 200, not JSON"), (404, "HTTP 404"), (503, "HTTP 503")],
+)
+@pytest.mark.parametrize("check", ["Channel", "Liveness"])
+async def test_a_failed_channel_check_logs_what_kick_answered(
+    tmp_path, caplog, check, status, text
+):
+    channels = {"a": ChannelInfo("a", 1, 2, True, [7])}
+    api = FakeAPI([camp("c1", channels=("a",))], channels)
+    miner = build(tmp_path, api)
+    async with running(miner):
+        await until(lambda: miner.path == "websocket")
+        api.channel_errors["a"] = KickError(status, "<html>secret-body</html>")
+        if check == "Liveness":
+            miner.viewers[0].lost.set()
+        else:
+            miner.clock[0] += 121
+        await until(lambda: f"{check} check failed" in caplog.text)
+    assert f"{check} check failed: {text}" in caplog.text
+    assert "secret-body" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("change", "text"),
+    [
+        ("offline", "a went offline, picking the next channel"),
+        ("restart", "a went offline, picking the next channel"),
+        ("category", "a changed category, picking the next channel"),
+        ("claimed", "a: Tier1 is done or no longer available, picking again"),
+        ("tier", "a: Tier1 is done or no longer available, picking again"),
+        ("lost-category", "a changed category, picking the next channel"),
+    ],
+)
+async def test_the_poll_logs_why_it_leaves_a_channel(tmp_path, caplog, change, text):
+    # Before, only a lost connection logged "went offline"; the poll changed channel silently.
+    caplog.set_level("INFO", logger="src.miner")
+    tiers = [Reward("r1", "Tier1", "", 60), Reward("r2", "Tier2", "", 120)]
+    api = FakeAPI([camp("c1", channels=("a", "b"), rewards=tiers)], two_channels())
+    miner = build(tmp_path, api)
+    async with running(miner):
+        await until(lambda: miner.path == "websocket" and miner.target.channel.slug == "a")
+        if change == "lost-category":  # the check after a dropped viewer connection
+            api.channels["a"] = ChannelInfo("a", 1, 2, True, [8])
+            miner.viewers[0].lost.set()
+            await until(lambda: text in caplog.text)
+            return
+        if change == "tier":  # a finished tier of a campaign with more to earn
+            api.progress_minutes["r1"] = 1.0
+            miner.clock[0] += 121
+            await until(lambda: text in caplog.text)
+            await until(lambda: miner.target is not None and miner.target.reward.id == "r2")
+            return
+        if change == "offline":
+            api.channels["a"] = ChannelInfo("a", 1, None, False, [7])
+        elif change == "restart":
+            api.channels["a"] = ChannelInfo("a", 1, 9, True, [7])
+        elif change == "category":
+            api.channels["a"] = ChannelInfo("a", 1, 2, True, [8])
+        else:
+            api.claimed.add("r1")  # claimed on Kick's side
+        miner.clock[0] += 121
+        await until(lambda: text in caplog.text)
+    assert caplog.text.count(", picking ") == 1
+
+
+@pytest.mark.parametrize(
     ("reasons", "text"),
     [
         (set(), "No live channel for any enabled campaign"),
