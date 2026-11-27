@@ -6,6 +6,10 @@
 - Show preview on the Main card plays the watched channel, muted, in your browser with Kick's own player, also during idle watch. Nothing is loaded from Kick's player before you press the button. The preview follows a channel change and closes when you leave Main, hide the tab, stop or pause mining, or press Close preview. It starts muted and has no fullscreen, because Kick's player turns its sound on when it leaves fullscreen. The miner does not use the preview. Not known: whether it counts as watch time, or changes how Kick counts the miner's, in a browser that is signed in to Kick.
 - The page may now show frames from `https://player.kick.com` (`frame-src` in the Content Security Policy), and from nowhere else.
 
+### Deployment
+- The image is also built for linux/arm64. CI starts the arm64 container and waits until it is healthy; mining on arm64 has not been tried.
+- A release image is published only after lint, tests and a container start pass.
+
 ## 2.9.0
 
 ### Mining
@@ -66,7 +70,7 @@
 - `Case seen: <name> (<status>, <recurrence>[, featured][, event], until <period end>): <description>` logs every case Kick lists, once per status and period, including cases the miner skips and cases after a refused claim.
 
 ### Deployment
-- Both compose files cap the container log at three files of 10 MB (Docker keeps it unbounded by default) and set `pids_limit: 512`. `.dockerignore` excludes `.env`, local caches and tooling folders.
+- `docker-compose.yml` caps the container log at three files of 10 MB (Docker keeps it unbounded by default) and sets `pids_limit: 512`. `.dockerignore` excludes `.env` and local caches.
 - The image drops five unused `uvicorn[standard]` packages (`uvloop`, `pyyaml`, `watchfiles`, `python-dotenv`, `httptools`), installs locked dependencies with `uv pip --compile-bytecode --require-hashes` before copying `src/`, runs under `tini`, and health-checks with BusyBox `wget` instead of starting Python every 30 seconds.
 - `SIGTERM` closes active noVNC viewers and shuts down within 5 seconds instead of hanging until `SIGKILL`.
 

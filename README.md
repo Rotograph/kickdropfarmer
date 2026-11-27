@@ -1,5 +1,9 @@
 # KickDropFarmer
 
+[![CI](https://github.com/Rotograph/kickdropfarmer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Rotograph/kickdropfarmer/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/Rotograph/kickdropfarmer)](https://github.com/Rotograph/kickdropfarmer/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/Rotograph/kickdropfarmer)](LICENSE)
+
 KickDropFarmer is a self-hosted Docker service that earns Kick.com drops. It signs in to your Kick account, finds a drop campaign with a live channel, watches that channel in the background and claims each reward when it unlocks. You control it from a web dashboard.
 
 It uses Kick's unofficial web endpoints and viewer protocol, which can change without notice. Automated watching may break Kick's Terms of Service and could lead to action against your account. Use it at your own risk.
@@ -87,7 +91,7 @@ A Linux host that stays on (a server or a PC) with Docker and the compose plugin
 
 ## Install
 
-The ready-made image is `ghcr.io/rotograph/kickdropfarmer` (linux/amd64). In an empty folder:
+The ready-made image is `ghcr.io/rotograph/kickdropfarmer` (linux/amd64; releases after 2.9.0 also carry linux/arm64, for example for a Raspberry Pi with a 64-bit system). In an empty folder:
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/Rotograph/kickdropfarmer/main/docker-compose.yml
@@ -357,7 +361,9 @@ Not confirmed against real Kick:
 
 ## Development
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). The test suite needs a POSIX system (tested on Linux). `uv run python scripts/dev_server.py` serves the dashboard with fake data.
+`uv run python scripts/dev_server.py` serves the dashboard with fake data, so you can work on it without a Kick account. [CONTRIBUTING.md](CONTRIBUTING.md) has the setup, the checks and the code rules; [docs/architecture.md](docs/architecture.md) explains how the parts fit together.
+
+Bug reports and pull requests are welcome. Good places to start are the [open issues](https://github.com/Rotograph/kickdropfarmer/issues) and the unconfirmed points under [Limits](#limits). Report a security problem [privately](SECURITY.md).
 
 ## Credits
 

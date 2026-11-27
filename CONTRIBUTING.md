@@ -22,6 +22,14 @@ uv run python scripts/check_kick_api.py  # checks that Kick's endpoints still ma
 
 Change dependencies with `uv add` and `uv remove`, not by editing `pyproject.toml`.
 
+## Pull requests
+
+- For anything bigger than a fix, open an issue first, so you do not build something that will not be merged.
+- One change per pull request, with a test for new behavior.
+- CI runs ruff, the tests on Python 3.12 and 3.13, and an image build for amd64 and arm64 that also starts the container. A release image is published only after all of that passes.
+- Say what you tried against the real Kick site and what ran only in the tests. Kick's endpoints are unofficial, so that difference matters in a review.
+- Leave your own session token, account name and logs out of issues, commits and screenshots.
+
 ## Test safety
 
 - Keep the autouse `os.killpg` fake in `tests/conftest.py`. A mocked pid converts to 1, and `os.killpg(1, SIGKILL)` signals every process of the user.

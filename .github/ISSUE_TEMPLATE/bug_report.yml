@@ -1,0 +1,39 @@
+name: Bug report
+description: Something does not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never post your session token, cookies, Discord webhook URL or the contents of `data/`. Anyone who has the token is signed in as you.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: For a mining problem, say what the Main card showed.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: At the bottom of the dashboard, or in `/status.json`.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log lines
+      description: From the Log card, or the file from Settings, Download diagnostics (it removes secrets). Read it before you post, because it names the channels you watch.
+      render: text
+  - type: input
+    id: setup
+    attributes:
+      label: Browser and Docker host
+      placeholder: Firefox on Android, Docker on Debian 13

@@ -1,0 +1,20 @@
+name: Feature request
+description: Something you miss
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The situation, before the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What should the miner or the dashboard do?
+  - type: textarea
+    id: kick
+    attributes:
+      label: Does it need something from Kick?
+      description: A page, a request or a setting on kick.com that shows it is possible.
