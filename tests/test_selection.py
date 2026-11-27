@@ -429,15 +429,15 @@ async def test_followed_channel_on_cooldown_is_skipped():
     assert target.channel.slug == "a"
 
 
-def test_eligible_game_order_beats_star_and_end_time():
+def test_star_beats_game_order_and_end_time():
     a = camp("a", 5, category=1)
     b = camp("b", 48, category=2)
     c = camp("c", 30, category=3)  # unlisted
     d = camp("d", 5, category=2)
     order = eligible([a, b, c, d], set(), NOW, {"a"}, game_order=[2, 1])
-    assert [x.id for x in order] == ["d", "b", "a", "c"]  # game 2, then 1, then unlisted
+    assert [x.id for x in order] == ["a", "d", "b", "c"]  # the star, then game 2, then unlisted
     starred = eligible([a, b, c, d], set(), NOW, {"b"}, game_order=[2, 1])
-    assert [x.id for x in starred] == ["b", "d", "a", "c"]  # star still orders inside a game
+    assert [x.id for x in starred] == ["b", "d", "a", "c"]
 
 
 def test_eligible_unlisted_skip_drops_other_games():
@@ -908,8 +908,27 @@ def test_game_order_and_star_still_order_the_finishable_and_the_unfinishable():
     a, b = camp("a", 48, category=1), camp("b", 48, category=2)
     x, y = hopeless("x", category=1), hopeless("y", category=2)
     order = eligible([a, b, x, y], set(), NOW, {"a", "x"}, game_order=[2, 1])
-    assert [c.id for c in order] == ["b", "a", "y", "x"]
+    assert [c.id for c in order] == ["a", "b", "x", "y"]
     assert [c.id for c in eligible([a, b, x, y], set(), NOW, {"a", "x"})] == ["a", "b", "x", "y"]
+
+
+@pytest.mark.parametrize("mode", ["priority", "ending_soonest"])
+def test_star_goes_before_the_game_list_and_the_end_date(mode):
+    a, b = camp("a", 5, category=1), camp("b", 48, category=2)
+    assert [c.id for c in eligible([a, b], set(), NOW, game_order=[1], order=mode)] == ["a", "b"]
+    assert [c.id for c in eligible([a, b], set(), NOW, {"b"}, game_order=[1], order=mode)] == [
+        "b",
+        "a",
+    ]
+
+
+@pytest.mark.parametrize("mode", ["priority", "ending_soonest"])
+def test_a_star_does_not_hold_back_an_urgent_campaign(mode):
+    star = camp("star", 48, category=2, rewards=[Reward("r", "R", "", 120)])
+    soon = camp("soon", 2, category=1, rewards=[Reward("r", "R", "", 60)])
+    r = ranked([star, soon], set(), NOW, {"star"}, game_order=[1], order=mode)
+    assert [c.id for c in r.order] == ["soon", "star"]
+    assert r.urgent == {"soon"} and not r.at_risk
 
 
 @pytest.mark.parametrize(

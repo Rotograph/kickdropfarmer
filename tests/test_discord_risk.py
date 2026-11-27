@@ -205,13 +205,19 @@ def advice(tmp_path, *, same_game, starred=False, order="priority"):
     return embed["description"]
 
 
-def test_at_risk_advice_same_rank_vs_other_game(tmp_path):
+def test_at_risk_advice_names_the_star_unless_the_blocker_has_one(tmp_path):
     base = "B is at risk: A comes first and leaves no time for it. "
     assert advice(tmp_path, same_game=True) == base + "Star it to put it first."
-    assert advice(tmp_path, same_game=False) == base + "Move G up or disable A."
+    assert advice(tmp_path, same_game=False) == base + "Star it to put it first."
     assert advice(tmp_path, same_game=True, starred=True) == base + "Disable A."
-    assert advice(tmp_path, same_game=True, order="ending_soonest") == base + "Disable A."
-    assert advice(tmp_path, same_game=False, order="ending_soonest") == base + "Disable A."
+    assert (
+        advice(tmp_path, same_game=True, order="ending_soonest")
+        == base + "Star it to put it first."
+    )
+    assert (
+        advice(tmp_path, same_game=False, order="ending_soonest")
+        == base + "Star it to put it first."
+    )
 
 
 def test_no_at_risk_when_blocker_co_credited(tmp_path):

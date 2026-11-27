@@ -1290,14 +1290,21 @@ def test_snapshot_without_target_has_empty_channel_keys(fake_miner, fake_login):
 def test_snapshot_queue_rows_carry_the_deadline_flags(fake_miner, fake_login):
     reward = Reward("r1", "Skin", "img", 120)
     rows = [
-        Campaign(cid, cid, "active", None, None, 1, "Game", "", [reward], ["s"])
-        for cid in ("a", "b", "c")
+        Campaign(cid, f"Camp {cid}", "active", None, None, 1, "Game", "", [reward], ["s"])
+        for cid in ("a", "b", "c", "d")
     ]
-    risk = {"b": AtRisk("Skin", "a"), "c": AtRisk(None, None)}
+    # "gone" is a blocker that is not in the order
+    risk = {"b": AtRisk("Skin", "a"), "c": AtRisk(None, None), "d": AtRisk("Skin", "gone")}
     fake_miner.ranking = lambda: Ranking(rows, frozenset({"a"}), risk, frozenset(), {})
     queue = snapshot(fake_miner, fake_login, LogBuffer())["queue"]
     flags = [(q["urgent"], q["at_risk"], q["reach"]) for q in queue]
-    assert flags == [(True, False, None), (False, True, "Skin"), (False, True, None)]
+    assert flags == [
+        (True, False, None),
+        (False, True, "Skin"),
+        (False, True, None),
+        (False, True, "Skin"),
+    ]
+    assert [q["blocker"] for q in queue] == ["", "Camp a", "", ""]
 
 
 def test_snapshot_channels_queue_and_last_claim(fake_miner, fake_login):
@@ -1318,7 +1325,7 @@ def test_snapshot_channels_queue_and_last_claim(fake_miner, fake_login):
     fake_miner.cooldowns = lambda: [("n", 60)]
     fake_miner.claims = [{"at": "t", "campaign": "Camp", "reward": "Skin", "game": "G"}]
     data = snapshot(fake_miner, fake_login, LogBuffer())
-    assert len(data["channels"]) == 24 and len(data["queue"]) == 10
+    assert len(data["channels"]) == 24 and len(data["queue"]) == 12
     assert data["channels"][0] == {
         "slug": "S",
         "viewers": 5,
@@ -1346,6 +1353,7 @@ def test_snapshot_channels_queue_and_last_claim(fake_miner, fake_login):
         "urgent": False,
         "at_risk": False,
         "reach": None,
+        "blocker": "",
     }
     assert data["last_claim"] == {"reward": "Skin", "campaign": "Camp", "at": "t"}
     assert data["campaigns"][0]["can_finish"] is True

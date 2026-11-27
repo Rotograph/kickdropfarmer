@@ -144,8 +144,9 @@ class FakeMiner:
         active[0].organization_id, active[1].organization_id = "dev-org-demo", "dev-org-sponsor"
         # The watched campaign cannot finish: 10 h of watching left, 4 h until it ends.
         reward.required_units = 1000
-        active[0].rewards[1].claimed = True
+        active[0].rewards[1].required_units, active[0].rewards[1].claimed = 300, True
         active[1].rewards[0].progress = 0.25
+        active[1].rewards[1].progress, active[1].rewards[1].claimed = 0.125, False
         # A third campaign that the miner skips, to show the skip reason and the Needs you filter.
         skipped = copy.deepcopy(active[1])
         skipped.id, skipped.name = "dev-skipped", "Skipped demo campaign"

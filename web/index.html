@@ -88,46 +88,56 @@
                     <div class="actions"><button id="kick-token-submit" type="submit">Use token</button></div>
                 </form>
             </section>
-            <section id="channels" class="card chan" aria-labelledby="channels-title">
-                <div class="chan-head">
-                    <h2 id="channels-title" tabindex="-1">Channels</h2>
+            <div class="queue-col">
+                <section id="queue" class="card" aria-labelledby="queue-title">
+                    <h2 id="queue-title" class="section-title" tabindex="-1">Mining queue</h2>
+                    <p id="queue-state" class="muted" hidden></p>
+                    <ol id="queue-list" class="rows"></ol>
+                    <p id="queue-empty" class="muted" hidden>Nothing is queued. Switch on a campaign in Inventory.</p>
+                    <button id="queue-more" type="button" class="secondary" aria-controls="queue-list" hidden></button>
+                    <div id="upnext" hidden>
+                        <h3 id="upnext-title">Starting soon</h3>
+                        <ul id="upnext-list" class="soon"></ul>
+                    </div>
+                </section>
+            </div>
+            <section id="channels" class="card chan fold" aria-labelledby="channels-title">
+                <div class="chan-head fold-head">
+                    <h2 id="channels-title" tabindex="-1"><span class="fold-wide">Channels</span><button type="button" class="fold-btn" aria-expanded="false" aria-controls="channels-body">Channels</button></h2>
+                    <span id="channels-sum" class="sum"></span>
                     <span id="channel-mode" class="pill plain mode-chip"></span>
                     <button id="channel-auto" type="button" class="secondary small" hidden>Back to auto</button>
                 </div>
-                <p class="muted chan-meta"><span id="channels-at"></span></p>
-                <p id="channels-note" class="skip-note" hidden></p>
-                <div class="chan-scroll">
-                    <ul id="channels-list" class="channel-list"></ul>
+                <div id="channels-body" class="fold-body">
+                    <p class="muted chan-meta"><span id="channels-at"></span></p>
+                    <p id="channels-note" class="skip-note" hidden></p>
+                    <div class="chan-scroll">
+                        <ul id="channels-list" class="channel-list"></ul>
+                    </div>
+                    <p id="channels-empty" class="empty" hidden></p>
                 </div>
-                <p id="channels-empty" class="empty" hidden></p>
             </section>
-            <div class="queue-col">
-                <section id="queue" class="card" aria-labelledby="queue-title">
-                    <h2 id="queue-title" class="section-title">Mining queue</h2>
-                    <ol id="queue-list" class="queue-list"></ol>
-                    <p id="queue-empty" class="muted" hidden>Nothing is queued. Switch on a campaign in Inventory.</p>
-                </section>
-                <section id="upnext" aria-labelledby="upnext-title" hidden>
-                    <h2 id="upnext-title" class="section-title">Starting soon</h2>
-                    <ul id="upnext-list" class="card upnext"></ul>
-                </section>
-            </div>
-            <section class="log-col" aria-labelledby="log-title">
-                <div class="section-head log-head">
-                    <h2 id="log-title">Log</h2>
-                    <div id="log-filters" class="segmented" role="group" aria-label="Filter log by level">
-                        <button type="button" class="chip secondary" data-level="all" aria-pressed="true">All</button>
-                        <button type="button" class="chip secondary" data-level="info" aria-pressed="false">Info</button>
-                        <button type="button" class="chip secondary" data-level="warn" aria-pressed="false">Warnings</button>
-                        <button type="button" class="chip secondary" data-level="error" aria-pressed="false">Errors</button>
-                    </div>
-                    <div class="log-tools">
-                        <button id="log-download" type="button" class="secondary small">Download log</button>
-                        <button id="log-clear" type="button" class="secondary small">Clear log</button>
-                    </div>
+            <section class="log-col fold" aria-labelledby="log-title">
+                <div class="fold-head">
+                    <h2 id="log-title"><span class="fold-wide">Log</span><button type="button" class="fold-btn" aria-expanded="false" aria-controls="log-body">Log</button></h2>
+                    <span id="log-sum" class="sum"></span>
                 </div>
-                <p id="log-status" class="muted" role="status"></p>
-                <pre id="log" tabindex="0" role="log" aria-live="off" aria-label="Log" translate="no"></pre>
+                <div id="log-body" class="fold-body">
+                    <div class="log-ctl">
+                        <div id="log-filters" class="segmented" role="group" aria-label="Filter log by level">
+                            <button type="button" class="chip secondary" data-level="all" aria-pressed="true">All</button>
+                            <button type="button" class="chip secondary" data-level="info" aria-pressed="false">Info</button>
+                            <button type="button" class="chip secondary" data-level="warn" aria-pressed="false">Warnings</button>
+                            <button type="button" class="chip secondary" data-level="error" aria-pressed="false">Errors</button>
+                        </div>
+                        <div class="log-tools">
+                            <button id="log-download" type="button" class="secondary small">Download log</button>
+                            <button id="log-clear" type="button" class="secondary small">Clear log</button>
+                        </div>
+                    </div>
+                    <p id="log-status" class="muted" role="status"></p>
+                    <pre id="log" tabindex="0" role="log" aria-live="off" aria-label="Log" translate="no"></pre>
+                </div>
             </section>
             </div>
         </div>
@@ -223,7 +233,7 @@
             </div>
             <div id="priority" class="card settings-group">
                 <h3 id="priority-title">Mining priority</h3>
-                <p class="muted">Campaigns that can still finish come first. Then the miner works through the games from the top; within a game it still follows stars, then the campaign that ends soonest. With "Ending soonest first" in What to mine, end time comes before this list.</p>
+                <p class="muted">Campaigns that can still finish come first, starred ones before the others. Then the miner works through the games from the top; within a game the campaign that ends soonest goes first. With "Ending soonest first" in What to mine, end time comes before this list.</p>
                 <ol id="priority-list" class="priority" aria-labelledby="priority-title"></ol>
                 <p id="priority-empty" class="muted" hidden>No games listed: every campaign is mined by end time.</p>
                 <div class="add-game">
@@ -385,7 +395,7 @@
                     <dt>Cooldown</dt>
                     <dd>A channel that stalled is skipped for 10 minutes. The Channels panel marks it On cooldown, and the idle card on Main lists the skipped channels.</dd>
                     <dt>Starred</dt>
-                    <dd>Within a game, starred campaigns are tried before the others. Within a campaign, channels you follow on Kick are tried first, and the channel being watched stays ahead of others of the same kind while it is live (a channel you do not follow only while it is among the 24 most watched), so a change in viewer counts does not move the watch. A live followed channel (or your channel pick) in another campaign that can finish, or if none can, another that cannot, wins over a channel you neither follow nor picked, unless that campaign has a star.</dd>
+                    <dd>Starred campaigns are mined before all others, whatever their game. A campaign that must start now to finish still goes first, and one that cannot finish still goes last. With Only the games on my list, a starred campaign of another game is still skipped. Within a campaign, channels you follow on Kick are tried first, and the channel being watched stays ahead of others of the same kind while it is live (a channel you do not follow only while it is among the 24 most watched), so a change in viewer counts does not move the watch. A live followed channel (or your channel pick) in another campaign that can finish, or if none can, another that cannot, wins over a channel you neither follow nor picked, unless that campaign has a star.</dd>
                     <dt>Switched off</dt>
                     <dd>A campaign with its switch off is never mined.</dd>
                     <dt>Signed out</dt>
@@ -402,7 +412,7 @@
             </section>
             <section class="card" aria-labelledby="help-priority">
                 <h3 id="help-priority">Choosing what is mined first</h3>
-                <p>Mining priority in Settings is an ordered list of games. The miner works in this order: campaigns whose next reward can still finish before the campaign ends (with a 5 minute grace) first, then the first listed game that has a live channel, then starred campaigns, then the one that ends soonest. Ending soonest first in What to mine puts end time before the list. In both orders a lower campaign is mined first when waiting would make it miss its end and going first costs the higher campaigns nothing they need; the queue marks it Ends soon. A campaign that cannot fit behind a higher one is marked At risk, and Discord can say why. Sponsor campaigns whose account is not linked are skipped unless Also mine sponsors marked not linked is on. The Mining queue on Main shows this order, and the Can finish filter on Inventory lists the campaigns that can finish. Games not on the list are mined after it, or never if you choose Only the games on my list (an empty list never blocks anything). Each change is saved at once and applies at the next check, within two minutes. Listed games show their rank on the Inventory cards. The Channel field on an Inventory card names a channel (or a kick.com link) to try first for that campaign. It is used only when the channel is on the campaign's own channel list (a campaign without a list accepts any channel in its category) and is not blocked; the card says when it is not used. If the channel is offline, the usual order applies. The Channels panel on Main lists the live channels of the current campaign; Watch on a row sets the same pick, the chip says Auto, Your pick or Pick not used, and Back to auto clears it. The list is as of the last pick, about every 5 minutes.</p>
+                <p>Mining priority in Settings is an ordered list of games. The miner works in this order: campaigns whose next reward can still finish before the campaign ends (with a 5 minute grace) first, then starred campaigns, then the first listed game that has a live channel, then the one that ends soonest. Ending soonest first in What to mine puts end time before the list. In both orders a lower campaign is mined first when waiting would make it miss its end and going first costs the higher campaigns nothing they need; its queue row says Moved up: ends soon. A campaign that cannot fit behind a higher one says Reaches only, with the last reward it still reaches, or Reaches no reward, and Discord can say why. Sponsor campaigns whose account is not linked are skipped unless Also mine sponsors marked not linked is on. The Mining queue on Main shows this order, and the Can finish filter on Inventory lists the campaigns that can finish. Games not on the list are mined after it, or never if you choose Only the games on my list (an empty list never blocks anything). Each change is saved at once and applies at the next check, within two minutes. Listed games show their rank on the Inventory cards. The Channel field on an Inventory card names a channel (or a kick.com link) to try first for that campaign. It is used only when the channel is on the campaign's own channel list (a campaign without a list accepts any channel in its category) and is not blocked; the card says when it is not used. If the channel is offline, the usual order applies. The Channels panel on Main lists the live channels of the current campaign; Watch on a row sets the same pick, the chip says Auto, Your pick or Pick not used, and Back to auto clears it. The list is as of the last pick, about every 5 minutes.</p>
             </section>
             <section class="card" aria-labelledby="help-block">
                 <h3 id="help-block">Blocking channels</h3>
@@ -433,12 +443,14 @@
                 <p>Rewards in one campaign fill together from the same watch time. When the longest remaining reward needs more time than is left before the campaign ends (a 5 minute grace applies), the card shows a warning such as Needs 6 h more, ends in 4 h: will not finish, and the Main card says This drop will not finish in time, with the time needed, the end time and how far the reachable minutes get (the hatched part of the bar). It then names another campaign that can still finish, if there is one. Rewards on the ignore list are left out.</p>
             </section>
             <section class="card" aria-labelledby="help-main">
-                <h3 id="help-main">Channels, facts and queue marks</h3>
-                <p>The Channels panel on Main lists the live channels of the current campaign. A row can carry the marks Watching, Live, Offline, Not checked, Followed, Blocked and On cooldown. Not checked means the miner did not look the channel up: a pick stops at the first live channel. Offline also covers a channel that streams another game than the campaign's. Watch on a row makes the miner use that channel for the campaign; an offline row has no Watch button, and a Not checked row shows Try. The chip reads Auto when the miner chooses, Your pick when your channel is used, and Pick not used when your pick is not on the list, is blocked, is offline or is on cooldown; Back to auto then clears it. The facts under the headline of the Main card show the channel, the daily case with the other open cases under it, the last claim and the warnings and errors from the last 60 minutes of log lines; each count opens the log at that level. Hide thumbnail under Channel details and actions hides the stream picture in this browser. In the Mining queue, Watching marks the campaign being mined and Will not finish marks a campaign whose next reward cannot finish before it ends.</p>
+                <h3 id="help-main">Queue, channels and facts</h3>
+                <p>The Mining queue on Main shows five campaigns in the order the miner works through them; Show more lists the rest. A row has the place, the name, which opens the campaign in Inventory, the next reward with its time to go, one bar for all rewards, the time left and the star. A phone leaves out the bar and the time left. The second line of a row is the game, or the reason the campaign waits: Passed over (the last channel search found nothing to watch for it), Will not finish (the next reward cannot finish before the campaign ends), Reaches only or Reaches no reward (not every reward fits), or Moved up: ends soon. The campaign being mined says Watching now. While the miner is paused, stopped or signed out, no row is watched or passed over.</p>
+                <p>The Channels panel on Main lists the live channels of the current campaign. A row has at most one of the states Watching, Blocked, On cooldown, Offline, Your pick (or Pick not used) and Not checked, plus Followed for a channel you follow. Not checked means the miner did not look the channel up: a pick stops at the first live channel. Offline also covers a channel that streams another game than the campaign's. Watch on a row makes the miner use that channel for the campaign; an offline row has no Watch button, and a Not checked row shows Try. The chip reads Auto when the miner chooses, Your pick when your channel is used, and Pick not used when your pick is not on the list, is blocked, is offline or is on cooldown; Back to auto then clears it. The facts under the headline of the Main card show the channel, the daily case with the other open cases under it, the last claim and the warnings and errors from the last 60 minutes of log lines; each count opens the log at that level. Hide thumbnail under Channel details and actions hides the stream picture in this browser.</p>
+                <p>On a narrow screen the order is the Main card, the queue, Channels and Log, and Channels and Log are folded behind their headings. A folded heading gives a short summary; press it to open or close the part. The browser remembers your choice. Opening the log from a count on the Main card does not change it.</p>
             </section>
             <section class="card" aria-labelledby="help-sponsors">
                 <h3 id="help-sponsors">Sponsor accounts and starting soon</h3>
-                <p>The Sponsor accounts panel on Inventory lists each sponsor with a current or upcoming campaign and a button to the sponsor's link page. A sponsor marked Claim waiting has a reward that could not be claimed until the account is linked. Starting soon on the Main page lists campaigns that start within 7 days.</p>
+                <p>The Sponsor accounts panel on Inventory lists each sponsor with a current or upcoming campaign and a button to the sponsor's link page. A sponsor marked Claim waiting has a reward that could not be claimed until the account is linked. Starting soon, in the Mining queue card on Main, lists campaigns that start within 7 days. It warns when you still have to link your sponsor account (not with Also mine sponsors marked not linked on), or when the campaign runs too short for its first or its later rewards.</p>
             </section>
             <section class="card" aria-labelledby="help-log">
                 <h3 id="help-log">Log tools and diagnostics</h3>

@@ -373,18 +373,18 @@ def ranked(  # noqa: PLR0917
 
     def priority(c: Campaign) -> tuple:
         return (
-            rank.get(c.category_id, len(rank)),
             c.id not in preferred,
+            rank.get(c.category_id, len(rank)),
             c.ends_at is None,
             c.ends_at or now,
         )
 
     def soonest(c: Campaign) -> tuple:
         return (
+            c.id not in preferred,
             c.ends_at is None,
             c.ends_at or now,
             rank.get(c.category_id, len(rank)),
-            c.id not in preferred,
         )
 
     by = soonest if order == "ending_soonest" else priority

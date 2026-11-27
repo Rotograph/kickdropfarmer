@@ -8,7 +8,6 @@ const ICONS = {
     star: 'M12 2.8l2.8 5.9 6.4.8-4.7 4.4 1.2 6.4L12 17.2l-5.7 3.1 1.2-6.4-4.7-4.4 6.4-.8z',
     check: 'M5 12.5l4.5 4.5L19 7.5',
     ext: 'M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5',
-    users: 'M16 20v-1.5a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4V20M9.5 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM21 20v-1.5a4 4 0 0 0-3-3.9M16 4.2a3.5 3.5 0 0 1 0 6.6',
     clock: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7v5l3 2',
     play: 'M7 4.5v15l12-7.5z',
     stop: 'M6 6h12v12H6z',
@@ -241,8 +240,8 @@ function closeError() {
     noticeRoom();
     if (!focused) return;
     const visible = n => n?.isConnected && n.getClientRects().length > 0;
-    const twin = fk && focusFk(document, fk);
-    (visible(control) ? control : visible(twin) ? twin : $('content')).focus();
+    const twin = fk && [...document.querySelectorAll(`[data-fk="${CSS.escape(fk)}"]`)].find(visible);  // a star is on two pages
+    (visible(control) ? control : twin || $('content')).focus();
 }
 let notifyTimer, notified = '';  // notified: the newest confirmation, so a caller can tell whether it is still its own
 function notify(text, stay = false) {
@@ -274,7 +273,8 @@ function fill(id, key, build) {
     // A Watch button disappears once its channel is the watched one; the channel's link takes its focus.
     const link = focused.startsWith('w:') ? focusFk(target, 'l:' + focused.slice(2)) : null;
     // A card can leave the list by the control in it (Ignore, the switch): then the page takes the focus.
-    (next || link || $(focused === 'mining' ? 'toggle' : 'content')).focus({ preventScroll: true });
+    // A queue row can leave the five that are shown: then the queue's title takes it.
+    (next || link || $(focused === 'mining' ? 'toggle' : id === 'queue-list' ? 'queue-title' : 'content')).focus({ preventScroll: true });
 }
 
 const focusFk = (root, key) => root.querySelector(`[data-fk="${CSS.escape(key)}"]`);
@@ -632,8 +632,8 @@ function renderNeed() {
         if (!count) return [];
         const link = el('a', count === 1 ? '1 campaign needs you' : `${count} campaigns need you`, { href: '#inventory', 'data-fk': 'need' });
         link.addEventListener('click', () => {
-            statuses.clear(); flags.clear(); flags.add('link');
-            search = ''; $('campaign-search').value = '';
+            showAllCampaigns();
+            flags.add('link');
         });
         return [link];
     });
@@ -664,6 +664,24 @@ function matches(c) {
         && (!words || (c.name + ' ' + (c.game || '')).toLowerCase().includes(words));
 }
 
+// Clears what can hide a campaign in Inventory, without storing that.
+function showAllCampaigns() {
+    statuses.clear(); flags.clear();
+    search = ''; $('campaign-search').value = '';
+}
+
+let wantedCampaign = '';  // the id of an #inventory/<id> address, until its card got the focus
+function focusCampaign() {
+    if (!wantedCampaign || page !== 'inventory' || !current?.campaigns.length) return;
+    const c = campaignById(wantedCampaign);
+    wantedCampaign = '';
+    if (!c) return;  // Kick no longer lists it
+    if (!matches(c)) { showAllCampaigns(); renderCampaigns(); }
+    const card = cards.get(c.id);
+    card.focus({ preventScroll: true });
+    card.scrollIntoView();
+}
+
 const time = iso => iso ? new Date(iso).getTime() : Infinity;
 // Active: watching, starred, ends soonest. Upcoming: starts soonest. Finished and expired: ended most recently first.
 function compareCampaigns(a, b, watchingId) {
@@ -681,11 +699,12 @@ async function saveCampaign(c, change, control) {
     if (!await post('/api/campaigns/' + encodeURIComponent(c.id), change, control)) return false;
     Object.assign(campaignById(c.id) ?? {}, change);  // shown now, not at the next state event
     renderCampaigns();
+    renderQueue();  // the star is in both lists
     return true;
 }
 
 function renderCampaign(c, watching) {
-    const card = el('article', null, { class: 'campaign' + (watching ? ' watching' : '') + (c.enabled ? '' : ' off') });
+    const card = el('article', null, { class: 'campaign' + (watching ? ' watching' : '') + (c.enabled ? '' : ' off'), tabindex: '-1', 'data-fk': 'c:' + c.id });
     const head = el('div', null, { class: 'campaign-head' });
     if (safeUrl(c.game_image)) head.append(picture(c.game_image, 44, 60));
     const title = el('div');
@@ -780,15 +799,10 @@ function renderCampaign(c, watching) {
     });
     const label = el('label', null, { class: 'switch' });
     label.append(toggle, el('span', 'Mine this campaign'));
-    const star = el('button', null, {
-        type: 'button', class: 'star', 'aria-label': 'Prefer ' + c.name, 'aria-pressed': String(c.preferred), 'data-fk': 'star' + c.id,
-    });
-    star.append(icon('star'));
-    star.addEventListener('click', () => saveCampaign(c, { preferred: star.getAttribute('aria-pressed') !== 'true' }, star));
     card.append(channelForm(c));
     const foot = el('div', null, { class: 'campaign-foot' });
     const actions = el('div', null, { class: 'campaign-actions' });
-    actions.append(star);
+    actions.append(starButton(c));
     foot.append(label, actions);
     card.append(foot);
     return card;
@@ -895,6 +909,7 @@ function renderCampaigns() {
 
 // ---- Facts under the verdict: what is watched, the daily case, other cases, the last claim and Discord. A fact without data is left out.
 function showLog(level) {
+    setFold('log', true, false);  // a jump, not a choice for next time
     logLevel = level;
     setLogStatus('');
     renderLog(logLines);
@@ -913,18 +928,28 @@ function fact(term, ...detail) {
 let counted = '', counts = {};
 function countLog(lines) {
     const key = JSON.stringify([lines.length, lines[0], lines.at(-1)]);  // enough: the log only grows at its end, scrolls or is cleared
-    if (key === counted) return;
+    if (key === counted) return counts;
     counted = key;
     counts = { warn: 0, error: 0 };
     const stampOf = line => Date.parse((/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})/.exec(line) || []).slice(1).join('T')) || 0;
     const stamps = lines.map(stampOf), cutoff = Math.max(0, ...stamps) - 3600e3;
     lines.forEach((line, i) => { const level = logLevelOf(line); if (level in counts && stamps[i] >= cutoff) counts[level]++; });
+    return counts;
+}
+const LOG_KINDS = [['error', 'error', 'bad'], ['warn', 'warning', 'warn']];
+// The folded Log heading: the same counts as the card.
+function renderLogSum(counts) {
+    const parts = LOG_KINDS.filter(([level]) => counts[level]).map(([level, word, tone]) => el('span', plural(counts[level], word), { class: tone }));
+    const nodes = parts.length ? [...parts.flatMap((part, i) => i ? [', ', part] : [part]), ' in the last hour'] : ['No warnings or errors in the last hour'];
+    const sum = $('log-sum');
+    if (sum.textContent !== nodes.map(n => n.textContent ?? n).join('')) sum.replaceChildren(...nodes);
 }
 function renderHealth(v) {
     if (kept('health')) return;
     const { last_claim: last, claims_count: total, logs, discord, points } = current;
     const target = 'need' in v ? current.target : null;  // same stale-target window as renderMore
-    countLog(logs);
+    const counts = countLog(logs);
+    renderLogSum(counts);
     const rejected = Boolean(discord.configured && discord.failing);
     const { daily_left: daily, daily_case: dailyCase, idle_channel: idle } = current.miner;
     const caseRows = current.cases || [];
@@ -956,7 +981,7 @@ function renderHealth(v) {
         }
         if (counts.warn || counts.error) {
             const line = el('small', 'Last hour: ');  // the counts cover the last 60 minutes of the log, not only this claim
-            for (const [level, word, tone] of [['error', 'error', 'bad'], ['warn', 'warning', 'warn']]) {
+            for (const [level, word, tone] of LOG_KINDS) {
                 if (!counts[level]) continue;
                 const text = plural(counts[level], word);
                 const button = el('button', text, { type: 'button', class: 'link-btn', 'data-tone': tone, 'data-fk': 'log-' + level, 'aria-label': `${text} in the last hour, show in the log` });
@@ -975,33 +1000,30 @@ function renderHealth(v) {
 }
 
 // ---- Channels panel: live channels of the current campaign, with a Watch button per row.
-const CHANNEL_LIVE = new Map([[true, ['Live', 'ok']], [false, ['Offline', 'bad']], [null, ['Not checked', '']]]);
 const mark = (text, tone) => el('span', text, { class: 'mark', 'data-tone': tone || '' });
 
-function channelRow(c, target, cooldownMin, mode) {
-    const li = el('li', null, { class: 'channel-row' + (c.watching ? ' watching' : '') });
-    const avatar = el('span', [...c.slug][0]?.toUpperCase() ?? '?', { class: 'avatar', 'aria-hidden': 'true' });
-    avatar.dataset.live = String(c.live);
+// One state per channel: why a pick cannot be used says more than "Your pick", which the chip says already.
+function channelState(c, cooldownMin, unused) {
+    if (c.watching) return [watchingText(), lost ? '' : 'ok'];
+    if (c.blocked) return ['Blocked', 'bad'];
+    if (c.cooling) return [cooldownMin ? `On cooldown ${cooldownMin}${NB}min` : 'On cooldown', 'warn'];
+    if (c.live === false) return ['Offline'];
+    if (c.override) return unused ? ['Pick not used', 'warn'] : ['Your pick'];
+    return c.live === null ? ['Not checked'] : null;
+}
+
+function channelRow(c, target, cooldownMin, unused) {
+    const li = el('li', null, { class: 'channel-row' + (c.watching ? ' watching' : '') + (c.blocked || c.cooling ? ' unusable' : '') });
     const body = el('div', null, { class: 'chan-body' });
-    const name = newTabLink(c.slug, safeUrl('https://kick.com/' + encodeURIComponent(c.slug)), { class: 'chan-name', 'data-fk': 'l:' + c.slug });
-    name.append(icon('ext'));
-    body.append(name);
-    if (c.title) body.append(el('p', c.title, { class: 'chan-title muted', title: c.title }));
-    const meta = el('div', null, { class: 'chan-marks' });
-    if (c.viewers != null) {
-        const viewers = el('span', null, { class: 'chan-viewers' });
-        viewers.append(icon('users'), c.viewers.toLocaleString(), el('span', ' viewers', { class: 'sr-only' }));
-        meta.append(viewers);
-    }
-    if (c.watching) meta.append(mark(watchingText(), lost ? '' : 'ok'));
-    if (c.override) meta.append(mode === 'unused' ? mark('Pick not used', 'warn') : mark('Your pick', 'ok'));
-    const [liveText, liveTone] = CHANNEL_LIVE.get(c.live) || CHANNEL_LIVE.get(null);
-    meta.append(mark(liveText, liveTone));
-    if (c.followed) meta.append(mark('Followed'));
-    if (c.blocked) meta.append(mark('Blocked', 'bad'));
-    if (c.cooling) meta.append(mark(cooldownMin ? `On cooldown ${cooldownMin}${NB}min` : 'On cooldown', 'warn'));
-    body.append(meta);
-    li.append(avatar, body);
+    const line = el('div', null, { class: 'chan-line' });
+    line.append(newTabLink(c.slug, safeUrl('https://kick.com/' + encodeURIComponent(c.slug)), { class: 'chan-name', 'data-fk': 'l:' + c.slug }));
+    const state = channelState(c, cooldownMin, unused);
+    if (state) line.append(mark(...state));
+    if (c.followed) line.append(mark('Followed'));
+    body.append(line);
+    const sub = [c.viewers != null && `${c.viewers.toLocaleString()} viewers`, c.title].filter(Boolean).join(', ');
+    if (sub) body.append(el('p', sub, { class: 'chan-sub', title: c.title || '' }));
+    li.append(body);
     if (target && !c.watching && !c.blocked && !c.cooling && c.live !== false) {  // an offline channel cannot be watched
         const watch = el('button', c.live === null ? 'Try' : 'Watch', { type: 'button', class: 'secondary small', 'aria-label': (c.live === null ? 'Try watching ' : 'Watch ') + c.slug, 'data-fk': 'w:' + c.slug });
         watch.addEventListener('click', async () => {
@@ -1080,9 +1102,14 @@ function renderChannels() {
         setText(empty, !idle && !signedOut && miner.reason ? (miner.reason.startsWith('No live channel') ? miner.reason : `${why}. ${miner.reason}`) : why);
     }
     $('channels-list').parentNode.hidden = !channels.length;
+    // The folded heading: the watched channel and how many others could be watched.
+    const watched = channels.find(c => c.watching)?.slug;
+    const others = channels.filter(c => c.live === true && !c.watching && !c.blocked && !c.cooling).length;
+    setText($('channels-sum'), !channels.length ? empty.textContent
+        : !watched ? `${others} live` : others ? `${watched}, ${others} more live` : watched);
     const minutes = new Map(cooldowns.map(c => [c.slug.toLowerCase(), Math.ceil(c.seconds_left / 60)]));
-    fill('channels-list', JSON.stringify([channels, target?.campaign_id, [...minutes], mode, watchingText()]), () => [...channels].sort((a, b) => (b.watching - a.watching) || (LIVE_RANK.get(a.live) ?? 1) - (LIVE_RANK.get(b.live) ?? 1))
-        .map(c => channelRow(c, target, minutes.get(c.slug.toLowerCase()), mode)));
+    fill('channels-list', JSON.stringify([channels, target?.campaign_id, [...minutes], unused && !switching, lost, watchingText()]), () => [...channels].sort((a, b) => (b.watching - a.watching) || (LIVE_RANK.get(a.live) ?? 1) - (LIVE_RANK.get(b.live) ?? 1))
+        .map(c => channelRow(c, target, minutes.get(c.slug.toLowerCase()), unused && !switching)));
 }
 $('channel-auto').addEventListener('click', async event => {
     const id = current.target?.campaign_id;
@@ -1097,40 +1124,174 @@ $('channel-auto').addEventListener('click', async event => {
 });
 
 // ---- Mining queue: the order the miner works through, next reward first.
-function renderQueue() {
-    const { queue, campaigns } = current;
-    $('queue-empty').hidden = queue.length > 0;
-    fill('queue-list', JSON.stringify([queue, campaigns.map(c => [c.id, c.game_image]), watchingText()]), () => queue.map(q => {
-        const li = el('li', null, { class: 'queue-row' + (q.watching ? ' watching' : '') });
-        li.append(picture(campaigns.find(c => c.id === q.id)?.game_image, 36, 48));
-        const body = el('div', null, { class: 'queue-body' });
-        const head = el('div', null, { class: 'queue-head' });
-        head.append(el('strong', q.name));
-        if (q.watching) head.append(mark(watchingText(), lost ? '' : 'ok'));
-        if (!q.can_finish) head.append(mark('Will not finish', 'warn'));
-        if (q.urgent) head.append(mark('Ends soon', 'warn'));
-        if (q.at_risk) head.append(mark('At risk', 'warn'));
-        body.append(head);
-        if (q.at_risk) body.append(el('p', q.reach ? `Reaches ${q.reach} at most` : 'Reaches no reward', { class: 'muted' }));
-        if (q.game && q.game.toLowerCase() !== q.name.toLowerCase()) body.append(el('p', q.game, { class: 'muted' }));
-        body.append(el('p', `Next: ${q.reward}`, { class: 'queue-next' }), bar(q.minutes, q.required, 'Progress for ' + q.reward));
-        body.append(el('p', `${q.minutes} / ${q.required}${NB}min`, { class: 'muted nw' }));
-        li.append(body);
-        return li;
-    }));
+// Why nothing is mined, in the order of verdict(); '' while mining.
+const queueState = () => current.miner.state === 'needs_login' ? 'login' : isPaused() ? 'paused'
+    : !current.miner.mining_enabled || current.miner.state === 'stopped' ? 'stopped' : '';
+const QUEUE_STATE_TEXT = {
+    login: 'Signed out. This is the order once you sign in.',
+    paused: 'Paused. The miner continues with this order.',
+    stopped: 'Stopped. This is the order once mining starts.',
+};
+const queueStateText = () => QUEUE_STATE_TEXT[queueState()] ?? '';
+
+// Every skip_code of src/selection.py; an unknown one shows the game. The page never reads the English skip_reason.
+const SKIP_TEXT = {
+    no_live_channel: 'Passed over: no live channel',
+    cooldown: 'Passed over: channels on cooldown',
+    live_blocked: 'Passed over: all live channels are blocked',
+    other_category: 'Passed over: live, but not in {game}',
+    lookup_failed: 'Passed over: channel lookup failed',
+    search_refused: 'Passed over: Kick refused the channel search',
+    pick_elsewhere: 'Passed over: your pick is live in another campaign',
+    follow_elsewhere: 'Passed over: a followed channel is live in another campaign',
+    uncredited: 'Passed over: earned no minutes, tried again later',
+    game_not_listed: 'This game is not on your list',
+    channels_blocked: 'You blocked all its channels',
+    rewards_ignored: 'You ignore every reward that is left',
+    link: 'Not mined: your {sponsor} account is not linked',
+    refused: 'Kick refused a claim',
+};
+
+function queueWarning(c, q) {
+    // The settings are saved before the watch ends, so a paused state can still carry the last search's reasons.
+    if (!queueState() && Object.hasOwn(SKIP_TEXT, c.skip_code)) {
+        return SKIP_TEXT[c.skip_code].replace('{game}', () => c.game || 'its game').replace('{sponsor}', () => c.organization || 'sponsor');
+    }
+    if (!q) return '';
+    if (!q.can_finish) return `Will not finish: needs ${span(q.required - q.minutes)}`;
+    if (q.at_risk) {
+        if (q.reach) return q.blocker ? `Reaches only ${q.reach}: ${q.blocker} goes first` : `Reaches only ${q.reach} before it ends`;
+        return q.blocker ? `Reaches no reward: ${q.blocker} goes first` : 'Reaches no reward before it ends';
+    }
+    return q.urgent ? 'Moved up: ends soon' : '';
+}
+// The second line of a row as [tone, text]; two only for a watched row with a warning.
+function queueReason(c, q) {
+    const warning = queueWarning(c, q);
+    if (q?.watching && !queueState()) {
+        const now = [verdict().tone === 'ok' ? 'ok' : 'muted', lost ? watchingText() : 'Watching now'];  // never greener than the card
+        return warning ? [now, ['warn', warning]] : [now];
+    }
+    return [warning ? ['warn', warning] : ['muted', c.game || '']];
 }
 
-// ---- Starting soon: campaigns that start within a week, under the queue.
+function svgNode(tag, attrs) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+    return node;
+}
+
+// One line for all rewards, because Kick keeps one watch-time counter per campaign. A tick is a reward.
+function rewardTrack(c) {
+    const max = Math.max(0, ...c.rewards.map(r => r.required));
+    if (!max) return null;
+    // Kick may no longer report the minutes of a claimed reward.
+    const done = Math.min(max, Math.max(...c.rewards.map(r => r.claimed ? r.required : r.minutes)));
+    const claimed = c.rewards.filter(r => r.claimed).length;
+    const node = el('div', null, { class: 'track', role: 'img', 'aria-label': `${claimed} of ${c.rewards.length} rewards claimed, ${done} of ${max} min watched` });
+    const svg = svgNode('svg', { 'aria-hidden': 'true', focusable: 'false' });
+    const at = minutes => (minutes / max * 100).toFixed(2) + '%';
+    svg.append(svgNode('rect', { class: 'done', x: 0, y: 4, height: 6, rx: 3, width: at(done) }));
+    const ends = c.ends_at ? Date.parse(c.ends_at) : NaN;
+    if (ends > Date.now() && campaignState(c) !== 'expired') {  // dotted: what no longer fits, as can_finish in src/selection.py
+        const from = Math.max(Date.now(), c.starts_at ? Date.parse(c.starts_at) : 0);
+        const reach = done + (ends - from + FINISH_GRACE_MS) / 60000;
+        if (reach < max) svg.append(svgNode('line', { class: 'miss', x1: at(reach), x2: '100%', y1: 7, y2: 7 }));
+    }
+    for (const r of c.rewards.length > 8 ? [] : c.rewards) {
+        svg.append(svgNode('rect', { class: done >= r.required ? 'tick got' : 'tick', x: at(r.required), y: 0, width: 3, height: 14, rx: 1.5, transform: 'translate(-3 0)' }));
+    }
+    node.append(svg);
+    return node;
+}
+
+function starButton(c) {
+    const star = el('button', null, {
+        type: 'button', class: 'star', 'aria-label': 'Mine first: ' + c.name, title: 'Mine first', 'aria-pressed': String(c.preferred), 'data-fk': 'star' + c.id,
+    });
+    star.append(icon('star'));
+    star.addEventListener('click', () => saveCampaign(c, { preferred: star.getAttribute('aria-pressed') !== 'true' }, star));
+    return star;
+}
+
+// `q` is the campaign's queue row, if it has one. `name` is the element that holds the name.
+function campaignRow(c, q, { place, name }) {
+    const reasons = queueReason(c, q);
+    // Green only for a watched row without a warning.
+    const row = el('div', null, { class: reasons.length === 1 && reasons[0][0] === 'ok' ? 'row watching' : 'row' });
+    const why = el('p');
+    reasons.forEach(([tone, text], i) => why.append(...(i ? ['. '] : []), el('span', text, { class: tone })));
+    if (c.game && reasons[0][1] === c.game) { why.className = 'game'; why.title = c.game; }  // only names are cut off
+    const who = el('div', null, { class: 'who' });
+    who.append(name, why);
+    const what = el('div', null, { class: 'what' });
+    if (q) what.append(el('p', `${q.reward}, ` + `${span(q.required - q.minutes)} to go`.replaceAll(' ', NB)));
+    const track = rewardTrack(c);
+    if (track) what.append(track);
+    const state = campaignState(c), upcoming = state === 'upcoming';
+    const at = upcoming ? c.starts_at : c.ends_at;
+    const minutes = (time(at) - Date.now()) / 60000;
+    const left = upcoming ? `Starts in ${span(minutes)}` : state !== 'active' ? 'Ended' : at && `${span(minutes)} left`;
+    const when = el('div', null, { class: 'when' });
+    if (left) when.append(el('b', left));
+    when.append(el('span', c.ends_at ? dayOf(at) : 'No end date'));
+    row.append(el('span', place, { class: 'pos' }), picture(c.game_image, 30, 40), who, what, when, starButton(c));
+    return row;
+}
+
+const QUEUE_ROWS = 5;
+let queueAll = false;  // "Show more" was pressed; not stored
+function renderQueue() {
+    const { queue } = current;
+    const line = $('queue-state'), text = queue.length ? queueStateText() : '';
+    setText(line, text);
+    line.hidden = !text;
+    $('queue-empty').hidden = queue.length > 0;
+    const rows = queueAll ? queue : queue.slice(0, QUEUE_ROWS);
+    const key = JSON.stringify([rows, rows.map(q => campaignById(q.id)), queueState(), lost, lost && lastStateAt, verdict().tone, Math.floor(Date.now() / 60000)]);
+    fill('queue-list', key, () => rows.map((q, i) => {
+        const name = el('a', null, { class: 'row-name', href: '#inventory/' + encodeURIComponent(q.id), title: q.name, 'data-fk': 'q:' + q.id });
+        name.append(el('span', q.name));
+        const li = el('li');
+        li.append(campaignRow(campaignById(q.id), q, { place: i + 1, name }));
+        return li;
+    }));
+    const more = $('queue-more'), extra = queue.length - QUEUE_ROWS;
+    if (extra <= 0 && document.activeElement === more) $('queue-title').focus({ preventScroll: true });
+    more.hidden = extra <= 0;
+    setText(more, queueAll ? 'Show fewer' : `Show ${extra} more`);
+    more.setAttribute('aria-expanded', String(queueAll));
+}
+$('queue-more').addEventListener('click', () => {
+    queueAll = !queueAll;
+    renderQueue();
+    $('queue-more').scrollIntoView({ block: 'nearest' });  // fewer rows can leave the button above the window
+});
+
+// ---- Starting soon: campaigns that start within a week, at the end of the queue card.
+// What the owner can still do about one before it starts; the link test mirrors link_reason in src/selection.py.
+function startWarning(c) {
+    if (!c.enabled) return '';
+    if (!current.miner.mine_unlinked && (c.connect_url || (c.link_url && ['unlinked', 'owner_unlinked'].includes(c.link_state)))) {
+        return `Link your ${c.organization || 'sponsor'} account first`;
+    }
+    const part = !c.can_finish ? 'the first reward' : c.finish && !c.finish.will_finish ? 'later rewards' : '';
+    return part && c.ends_at ? `Runs ${span((time(c.ends_at) - time(c.starts_at)) / 60000)}: ${part} will not finish` : '';
+}
+
 function renderUpNext() {
     const soon = Date.now() + UPNEXT_DAYS * 864e5;
     const list = current.campaigns.filter(c => campaignState(c) === 'upcoming' && c.starts_at && new Date(c.starts_at) <= soon)
         .sort((a, b) => time(a.starts_at) - time(b.starts_at));
     $('upnext').hidden = !list.length;
-    fill('upnext-list', JSON.stringify(list.map(c => [c.id, c.name, c.game, c.starts_at, startsText(c.starts_at)])), () => list.map(c => {
-        const when = el('strong', startsText(c.starts_at));
-        when.title = 'Starts ' + new Date(c.starts_at).toLocaleString();
+    const rows = list.map(c => [c, startsText(c.starts_at).replace(/^starts /, ''), startWarning(c)]);
+    const key = JSON.stringify([current.miner.mine_unlinked, rows.map(([c, when, warning]) => [c.id, c.name, c.game, c.starts_at, when, warning])]);
+    fill('upnext-list', key, () => rows.map(([c, when, warning]) => {
+        const what = el('span', c.name);
+        if (c.game) what.append(' \u00b7 ', el('span', c.game, { class: 'muted' }));
         const item = el('li');
-        item.append(when, el('span', c.game || '', { class: 'muted' }), el('span', c.name));
+        item.append(el('b', when, { title: 'Starts ' + new Date(c.starts_at).toLocaleString() }), what);
+        if (warning) item.append(el('span', warning, { class: 'warn' }));
         return item;
     }));
 }
@@ -1409,6 +1570,24 @@ function renderLog(lines) {
     if (atBottom) log.scrollTop = log.scrollHeight;
 }
 
+// Under 900 px Channels and Log fold behind their heading (styles.css). What the owner chose is kept in kdm.folds.
+function setFold(name, open, store = true) {
+    const button = document.querySelector(`[aria-controls="${name}-body"]`);
+    button.closest('.fold').classList.toggle('open', open);
+    button.setAttribute('aria-expanded', String(open));
+    if (store) remember('kdm.folds', { ...stored('kdm.folds'), [name]: open });
+    if (open && name === 'log') $('log').scrollTop = $('log').scrollHeight;  // lines that came while folded left it at the top
+}
+for (const name of ['channels', 'log']) {
+    const button = document.querySelector(`[aria-controls="${name}-body"]`);
+    button.addEventListener('click', () => setFold(name, button.getAttribute('aria-expanded') !== 'true'));
+    setFold(name, stored('kdm.folds')[name] === true, false);
+}
+// A wider window shows a folded log without setFold.
+matchMedia('(min-width: 900px)').addEventListener('change', event => {
+    if (event.matches && !$('log-body').closest('.fold').classList.contains('open')) $('log').scrollTop = $('log').scrollHeight;
+});
+
 $('log-filters').addEventListener('click', event => {
     const chip = event.target.closest('.chip');
     if (!chip || !LOG_LEVELS.includes(chip.dataset.level)) return;
@@ -1537,7 +1716,7 @@ function renderTick() {
     const v = verdict();
     renderHeader(miner, v);
     renderSession(miner.state === 'needs_login' ? null : session);
-    if (page === 'main') { renderNow(v); renderHealth(v); renderUpNext(); }
+    if (page === 'main') { renderNow(v); renderHealth(v); renderQueue(); renderUpNext(); }
     if (page === 'inventory') { renderCampaigns(); renderSponsors(); }
     if (page === 'history' && !historyError && `${claimsCount}|${claimsLatest}` !== historyKey) loadHistory();
 }
@@ -1555,7 +1734,7 @@ function render(state) {
     $('pause-btn').hidden = !miner.mining_enabled || isPaused() || needsLogin;
     if ($('pause-btn').hidden) closePause(false);
     $('main-grid').classList.toggle('needs-login', needsLogin);
-    if (page === 'main') { renderQueue(); renderLog(logs); }
+    if (page === 'main') renderLog(logs);
     if (page === 'main' || pendingPick || pendingShown) renderChannels();  // the notice of a pick that is being tried shows on every page
     if (page === 'settings') {
         renderPriority();
@@ -1566,6 +1745,7 @@ function render(state) {
     }
     renderReload();
     setText($('version'), 'Version ' + state.version);
+    focusCampaign();
 }
 
 // ---- Pause menu: a disclosure button with a row of choices below the header.
@@ -2092,10 +2272,15 @@ function showPage(name, focus) {
 }
 
 function route(focus) {
-    const hash = location.hash.slice(1);
-    const name = hash === 'dashboard' ? 'main' : hash;
+    const hash = location.hash.slice(1), slash = hash.indexOf('/');
+    const head = slash < 0 ? hash : hash.slice(0, slash);
+    const name = head === 'dashboard' ? 'main' : head;
+    wantedCampaign = '';  // set after showPage, whose scroll to the top would undo the jump
     if (PAGES.includes(name)) showPage(name, focus);
     else if (page === null) showPage('main', false);
+    if (name !== 'inventory' || slash < 0) return;
+    try { wantedCampaign = decodeURIComponent(hash.slice(slash + 1)); } catch (_) { return; }  // a broken % names none
+    focusCampaign();
 }
 window.addEventListener('hashchange', () => route(true));
 document.querySelector('.skip').addEventListener('click', event => {
@@ -2106,8 +2291,8 @@ $('filters').addEventListener('click', event => {
     const chip = event.target.closest('.chip');
     if (!chip) return;
     if (chip.id === 'clear-filters') {
-        statuses.clear(); flags.clear(); DEFAULT_STATUSES.forEach(k => statuses.add(k));
-        search = ''; $('campaign-search').value = '';
+        showAllCampaigns();
+        DEFAULT_STATUSES.forEach(k => statuses.add(k));
     } else {
         const set = chip.dataset.status ? statuses : flags, key = chip.dataset.status || chip.dataset.flag;
         if (!set.delete(key)) set.add(key);

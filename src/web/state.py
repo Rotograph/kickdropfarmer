@@ -19,7 +19,6 @@ from src.web.diagnostics import redact_log
 
 
 CHANNELS_SHOWN = 24
-QUEUE_SHOWN = 10
 MAX_LOG_LINE = 4096
 # Reasons ranked() decides now; miner.skipped, refreshed at the next pick, may be older.
 RANKED_CODES = {
@@ -115,6 +114,7 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
     # Balance of the watched (mining or idle) channel; None until one was parsed.
     channel = target.channel if target else miner.idle_channel
     order_ids = {c.id for c in ranking.order}
+    names = {c.id: c.name for c in ranking.order}
 
     def skip_reason(c) -> str:
         if target is not None and target.campaign.id == c.id:
@@ -204,8 +204,11 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
                 "urgent": c.id in ranking.urgent,
                 "at_risk": c.id in ranking.at_risk,
                 "reach": ranking.at_risk[c.id].reach if c.id in ranking.at_risk else None,
+                "blocker": names.get(ranking.at_risk[c.id].blocker, "")
+                if c.id in ranking.at_risk
+                else "",
             }
-            for c in ranking.order[:QUEUE_SHOWN]
+            for c in ranking.order
             for reward in [next_reward(c, ignored)]
         ],
         "last_claim": None

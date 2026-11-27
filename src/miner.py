@@ -1011,17 +1011,10 @@ class Miner:
         name, s = escape(blocker.name), self.settings
         if watching == campaign.id:
             return f"fine while {name} has no live channel."
-        ids = [g["id"] for g in s.game_order]
-
-        def rank(c: Campaign) -> int:
-            return ids.index(c.category_id) if c.category_id in ids else len(ids)
-
-        if blocker.id in s.preferred_campaigns or s.mining_order == "ending_soonest":
+        if blocker.id in s.preferred_campaigns:
             advice = f"Disable {name}."
-        elif rank(blocker) == rank(campaign):
-            advice = "Star it to put it first."
         else:
-            advice = f"Move {escape(campaign.category_name)} up or disable {name}."
+            advice = "Star it to put it first."
         return f"{name} comes first and leaves no time for it. {advice}"
 
     def _warn_at_risk(
