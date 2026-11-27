@@ -272,7 +272,6 @@ localStorage (per viewer, wrapped in try/catch, values checked on read; `stored`
 |-----|-------|-------------------|
 | `kdm.inventory` | `{statuses, flags}` | statuses in `active`, `upcoming`, `finished`, `expired`; flags in `starred`, `link` |
 | `kdm.history` | `{game, since}` | `game` is a string cut to 100 characters; `since` matches `YYYY-MM-DD` |
-| `kdm.folds` | `{channels, log}` | only `true` opens a fold |
 | `kdm.log` | `{level}` | one of `all`, `info`, `warn`, `error` |
 | `kdm.folds` | `{channels, log}` | only `true` opens a fold |
 

@@ -5,7 +5,7 @@
 ### Mining
 - A star now puts a campaign before every other game, also with "Ending soonest first". Before, it only counted between campaigns of the same game. Campaigns that must start now to finish still go first, and campaigns that cannot finish still go last.
 - The at-risk message now advises to star the campaign, or to disable the campaign in the way when that one is starred.
-- A claim or a case opening can no longer go out twice when Kick closes a connection without an answer. The HTTP library repeated such a request by itself on a reused connection, so these requests now get a new one.
+- When Kick closes a reused connection without an answer, the HTTP library no longer repeats a claim or a case opening by itself: these requests now get a new connection. Tested against a local server, not yet against Kick.
 
 ### Dashboard
 - The Mining queue shows the whole order, five rows first. Each row says why a campaign waits, shows the next reward with one bar for all rewards and the time left, and its name opens the campaign in Inventory. The star can be set in the row.

@@ -87,13 +87,21 @@ The Main page shows what the miner is doing now.
 | No-progress headline | After 3 minutes without progress, the card says No progress for N min and that the miner switches to the browser fallback or gives up on the channel after the stall window. |
 | Log | Recent log lines. |
 
+![Main page: the drop being earned, the channels and the mining queue](screenshots/main.png)
+
 Below 900 px wide the order is Main card, queue, Channels, Log. Channels and Log are then folded behind their headings, which show a summary such as the watched channel with the number of other live channels, or the errors and warnings of the last hour. The browser remembers what you opened.
+
+![Main page on a phone](screenshots/main-phone.png)
 
 Channel details and actions on the card holds the stream title, channel points, watch path and thumbnail. Block channel blocks the channel being watched, and Hide thumbnail hides the picture in this browser. Why N campaigns are skipped lists the campaigns the miner passed over. When the reward cannot be earned before the campaign ends, the card says "This drop will not finish in time", shows how many minutes are still reachable (hatched in the bar) and names another campaign that can still finish. When the miner is stuck, it says "No progress for N min" and, if it applies, "Will not finish: needs 6 h". The longest remaining reward decides, because Kick counts one watch time per campaign.
 
 In the Channels panel each channel has its viewers, title and at most one state (Watching, Blocked, On cooldown, Offline, Your pick, Pick not used or Not checked), plus Followed for a channel you follow. Watch on a row makes that channel your pick for the campaign, and Back to auto clears your pick. A chip shows who chose: Auto, Your pick, Switching (your new pick is saved and the miner has not moved yet), or Pick not used, with the reason: blocked, not on the campaign's channel list, on cooldown, offline, or not usable at the last check. Offline channels have no Watch button, and a channel the miner has not looked up yet shows Try. The panel is updated at every pick (about every 5 minutes) and shows its "as of" time.
 
 The log has level filters (All, Info, Warnings, Errors; remembered per browser). Download log saves the lines the dashboard holds as a text file, and Clear log empties the log for every viewer. Every run of 24 or more characters that contains a digit is masked; only an exact 26-character Kick id stays readable, and only in the dashboard log. Each new watch logs `Watching <channel> for <campaign>`, with "(followed)" or "(your pick)" when that is the reason.
+
+There is a dark and a light theme; the dashboard follows your system.
+
+![Main page in the light theme](screenshots/main-light.png)
 
 ### Inventory
 
@@ -111,7 +119,7 @@ Every claimed drop, newest first, with game and date filters (and a Clear filter
 
 | Setting | What it does |
 |---------|--------------|
-| Mining priority | A list of games. The miner works through it from the top: among campaigns that can finish, the first listed game with a live channel wins. Starred campaigns come before this list, whatever their game; end dates only order campaigns within one game. |
+| Mining priority | A list of games. The miner works through it from the top: among campaigns that can finish, the first listed game with a live channel wins. Starred campaigns come before this list, whatever their game; end dates only order campaigns within one game, unless you choose "Ending soonest first". |
 | What to mine | Games (all, or only the games on the list; an empty list never blocks anything), the order (priority list or ending soonest first) and whether to also mine sponsors marked not linked. One save, one rollback. |
 | Followed channels | The ranked list the idle watch uses first (move up or down, remove, and a channel points badge per channel) and your other follows with a Rank button, see [Idle watch](#idle-watch). |
 | Blocked channels | Kick channels the miner never watches. Block channel on the Main card adds the channel being watched. This card also shows how many of your followed channels were read. |
@@ -128,10 +136,6 @@ Every claimed drop, newest first, with game and date filters (and a Clear filter
 ### Help
 
 The Help page explains the states, pause, the priority list, blocking and ignoring, the Discord events and how to update.
-
-![Main page in the light theme](screenshots/main-light.png)
-
-![Main page on a phone](screenshots/main-phone.png)
 
 ## Features
 
@@ -174,7 +178,7 @@ Kick does not say whether an account is linked, so the miner infers a link state
 | New campaign | off |
 | Now watching | off |
 
-At risk is sent once per campaign, cause and best reward that still fits: a cause sends again only for a reach it has not sent before, so a campaign that hovers on a reward boundary pings at most once per reward. A new blocker, or a change from "fine while" to blocked, counts as a new cause; "fine while" itself is sent once per blocker. This is kept in memory while the miner runs, so a restart can send each warning once more. It comes from the deadline plan, from a refused claim, from the pick (a campaign with under 2 hours of slack, our choice, and no usable channel) and, when Will not finish is off, from a campaign that could finish at the last refresh and no longer can ("it can no longer finish in time."). That last warning skips campaigns the miner does not mine anyway: disabled, not on your list, sponsor not linked, refused, all rewards ignored, or every listed channel blocked. The cause names what is wrong: "fine while <campaign> has no live channel", "its channels are live, but not in <category>", "no live channel", "channel lookup failed", "live channels on cooldown", "Kick refused the channel search", "Kick refused its claim", "it can no longer finish in time.", "several higher campaigns leave no time for it.", or the higher campaign that takes the time with what you can do (star the campaign, move the game up or disable the other campaign). A campaign that only a higher one with the same stream blocks gets no message, because one stream may count for both. Times in the message are Discord timestamps (your local time, with "in 3 hours"). A pushed-out campaign is warned only once the higher campaign can finish, see [Deadline order](#deadline-order).
+At risk is sent once per campaign, cause and best reward that still fits: a cause sends again only for a reach it has not sent before, so a campaign that hovers on a reward boundary pings at most once per reward. A new blocker, or a change from "fine while" to blocked, counts as a new cause; "fine while" itself is sent once per blocker. This is kept in memory while the miner runs, so a restart can send each warning once more. It comes from the deadline plan, from a refused claim, from the pick (a campaign with under 2 hours of slack, our choice, and no usable channel) and, when Will not finish is off, from a campaign that could finish at the last refresh and no longer can ("it can no longer finish in time."). That last warning skips campaigns the miner does not mine anyway: disabled, not on your list, sponsor not linked, refused, all rewards ignored, or every listed channel blocked. The cause names what is wrong: "fine while <campaign> has no live channel", "its channels are live, but not in <category>", "no live channel", "channel lookup failed", "live channels on cooldown", "Kick refused the channel search", "Kick refused its claim", "it can no longer finish in time.", "several higher campaigns leave no time for it.", or the higher campaign that takes the time with what you can do (star the campaign, or disable the other one when that one is starred). A campaign that only a higher one with the same stream blocks gets no message, because one stream may count for both. Times in the message are Discord timestamps (your local time, with "in 3 hours"). A pushed-out campaign is warned only once the higher campaign can finish, see [Deadline order](#deadline-order).
 
 Messages are Discord embeds with a title, fields, a link and a picture. Mentions are disabled unless you set a mention in Settings (a Discord user id, or `&` and a role id; the copied forms `<@id>`, `<@!id>` and `<@&id>` work too): then the sign-in, account link and at risk messages ping it, and no other message does. The claim message of a campaign's last reward carries the field "Status: Campaign complete". A Kick 403 notice goes out as Kick trouble, without the mention. Claims are never dropped from the queue; other events are dropped once 100 messages wait. The sender puts up to 10 embeds in one message, so after an upgrade (the first refresh claims every finished reward of expired campaigns) or any burst of claims they can arrive as several batched messages. If Discord rejects a batch with HTTP 400, each message is sent alone. A batch that fails on a network error, a Discord server error (5xx), a second 429 or an unexpected error is sent again after 60 s, in order: claims until they get through, other messages once, after which they count as dropped. A claim looks like TwitchDropsMiner's: "Drop Claimed!" with Campaign, Game, Drop (the reward's tier, such as "2 of 5") and Reward, with the reward picture below. If Discord rejects an embed (HTTP 400), the miner sends the message once as plain text. Each event is sent once, with a 10 s timeout. When Discord answers 401, 403 or 404, sending stops until you save a new URL or a test message succeeds.
 
