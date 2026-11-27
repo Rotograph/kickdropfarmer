@@ -76,6 +76,26 @@ def test_to_claim_skips_claimed():
     assert [(x.id, r.id) for x, r in to_claim([c])] == [("a", "1")]
 
 
+def test_to_claim_takes_done_rewards_of_expired_campaigns_in_the_grace_period():
+    # Kick keeps finished rewards claimable under Expired until the grace period ends.
+    def done(cid, status, claimed=False, progress=1.0):
+        return camp(
+            cid, -2, status=status, rewards=[Reward(f"{cid}-r", "R", "", 60, progress, claimed)]
+        )
+
+    campaigns = [
+        done("exp", "expired"),
+        done("exp-half", "expired", progress=0.5),
+        done("exp-claimed", "expired", claimed=True),
+        done("exp-off", "expired"),
+        done("act-off", "active"),
+        done("odd", "unknown"),
+        done("soon", "upcoming"),
+    ]
+    got = [c.id for c, _ in to_claim(campaigns, disabled={"exp-off", "act-off"})]
+    assert got == ["exp", "act-off"]  # a disabled active campaign is still claimed, as before
+
+
 async def test_pick_target_uses_listed_live_channel_in_category():
     c = camp("a", channels=["off", "wrongcat", "good"])
     api = FakeAPI(
@@ -124,9 +144,14 @@ async def test_pick_target_skips_campaign_when_category_lookup_fails():
             raise KickError(503)
 
     first = camp("g", 2)
+    second = camp("a", 48, channels=["good"], category=8)
+    api = FailingAPI({"good": live("good", 8)})
+    assert (await pick_target([first, second], set(), api, {}, NOW, 0.0)).campaign.id == "a"
+    # Same game: the other campaign's channel counts for both, so g takes it without a search.
     second = camp("a", 48, channels=["good"])
     api = FailingAPI({"good": live("good")})
-    assert (await pick_target([first, second], set(), api, {}, NOW, 0.0)).campaign.id == "a"
+    target = await pick_target([first, second], set(), api, {}, NOW, 0.0)
+    assert (target.campaign.id, target.channel.slug) == ("g", "good")
 
 
 def test_stall_detector_resets_when_minutes_drop():
@@ -1076,3 +1101,103 @@ async def test_the_follow_scan_keeps_a_current_followed_channel_whose_lookup_fai
         [second, first], set(), api, {}, NOW, 0, followed={"f"}, current=current
     )
     assert (target.campaign.id, target.channel) == ("second", current.channel)
+
+
+class StackAPI(FakeAPI):
+    """FakeAPI that records lookups; a KickError value is raised instead of returned."""
+
+    def __init__(self, channels, category_streams=()):
+        super().__init__(channels, category_streams)
+        self.looked_up = []
+
+    async def channel(self, slug):
+        self.looked_up.append(slug)
+        value = self.channels.get(slug) or ChannelInfo(slug, 1, 2, False, [7])
+        if isinstance(value, KickError):
+            raise value
+        return value
+
+
+async def stack_pick(campaigns, streams, channels=None, **kw):
+    api = StackAPI(channels or {s: live(s) for s in streams}, streams)
+    kw.setdefault("failed", {})
+    failed = kw.pop("failed")
+    target = await pick_target(campaigns, set(), api, failed, NOW, 1000.0, **kw)
+    return (target.channel.slug if target else None), api
+
+
+@pytest.mark.parametrize(
+    ("others", "kw", "want"),
+    [
+        ([camp("b", channels=["b"])], {}, "b"),  # counts for both: beats the busier a
+        (
+            [camp("b", channels=["b", "c"]), camp("c", channels=["c"])],
+            {},
+            "c",
+        ),  # two lists beat one
+        ([camp("b", channels=["B"])], {}, "b"),  # the slug is matched without case
+        ([camp("b", channels=["b"])], {"followed": {"a"}}, "a"),  # a follow beats stacking
+        ([camp("b", channels=["b"])], {"overrides": {"a": "a"}}, "a"),  # a pick beats stacking
+        ([camp("b", channels=["b"])], {"blocked": {"b"}}, "a"),
+        ([camp("b", channels=["b"])], {"failed": {"b": 1000.0}}, "a"),  # cooling
+        ([camp("b", channels=["b"], category=8)], {}, "a"),  # another game
+        # another can-finish tier: b ends before its 600 minutes can be watched
+        ([camp("b", 1, channels=["b"], rewards=[Reward("b-r", "R", "", 600)])], {}, "a"),
+        ([camp("b")], {}, "a"),  # a category-wide campaign reorders nothing
+    ],
+)
+async def test_pick_prefers_a_channel_that_counts_for_more_campaigns(others, kw, want):
+    slug, _ = await stack_pick([camp("a", 2), *others], ["a", "b", "c"], **kw)
+    assert slug == want
+
+
+async def test_a_running_watch_is_not_moved_for_stacking():
+    a = camp("a", 2)
+    current = Target(a, a.rewards[0], live("a"))
+    slug, _ = await stack_pick([a, camp("b", channels=["b"])], ["a", "b"], current=current)
+    assert slug == "a"
+
+
+async def test_a_current_followed_extra_keeps_its_lead_over_a_stack_channel():
+    a = camp("a", 2)
+    current = Target(a, a.rewards[0], live("x"))
+    channels = {"x": live("x"), "y": live("y")}
+    slug, _ = await stack_pick(
+        [a, camp("b", channels=["y"])], [], channels, followed={"x", "y"}, current=current
+    )
+    assert slug == "x"
+
+
+async def test_stack_channels_outside_the_category_list_are_looked_up_as_extras():
+    others = [camp("b", channels=["b"])]
+    slug, api = await stack_pick([camp("a", 2), *others], ["a"], {"a": live("a"), "b": live("b")})
+    assert slug == "b"  # a small partner channel the top-24 category list leaves out
+
+
+async def test_stack_extras_are_capped_and_stop_after_a_refusal():
+    many = [camp("b", channels=[f"b{i}" for i in range(5)])]
+    _, api = await stack_pick([camp("a", 2), *many], ["a"], {"a": live("a")})
+    assert api.looked_up == ["b0", "b1", "b2", "a"]  # offline extras, at most three
+    refused = {"a": live("a"), "b0": KickError(429)}
+    slug, api = await stack_pick([camp("a", 2), *many], ["a"], refused)
+    assert (slug, api.looked_up) == ("a", ["b0", "a"])
+
+
+async def test_a_followed_channel_in_a_later_campaign_beats_a_stack_fallback():
+    # b is the stack pick for a but not followed; the scan finds the followed f for c.
+    campaigns = [camp("a", 2), camp("b", channels=["b"]), camp("c", channels=["f"], category=8)]
+    channels = {"a": live("a"), "b": live("b"), "f": live("f", category=8)}
+    skipped = {}
+    slug, _ = await stack_pick(campaigns, ["a", "b"], channels, followed={"f"}, skipped=skipped)
+    assert slug == "f" and skipped["a"] == "a channel you follow is live in another campaign"
+
+
+async def test_a_running_stack_extra_keeps_its_slot_past_the_cap():
+    # a watches b, an extra for b's campaign; three new listed campaigns sort before b by name.
+    a = camp("a", 2)
+    others = [camp(c, channels=[c]) for c in ("aa", "ab", "ac")] + [camp("b", channels=["b"])]
+    current = Target(a, a.rewards[0], live("b"))
+    slug, api = await stack_pick(
+        [a, *others], ["a"], {"a": live("a"), "b": live("b")}, current=current
+    )
+    assert (slug, api.looked_up[0]) == ("b", "b")

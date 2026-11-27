@@ -16,9 +16,10 @@ from src.auth.desktop import renew_cookies
 from src.auth.session import SessionStore, session_expires, session_token
 from src.config import Settings
 from src.discord import DiscordNotifier, escape
+from src.kick.api import ClaimResult
 from src.kick.browser_watch import BrowserWatch
 from src.kick.http import AuthError, KickError
-from src.kick.models import Campaign, Challenge, ChannelInfo, LiveChannel, _http_url
+from src.kick.models import Campaign, Challenge, ChannelInfo, LiveChannel, Reward, _http_url
 from src.kick.viewer import ViewerWatch
 from src.selection import (
     FAILED_COOLDOWN,
@@ -47,6 +48,9 @@ EXPIRY_WARN = timedelta(days=3)  # our choice: warn when the session cookie ends
 # Our choice: 4xx that say "try again later" (request timeout, session expired, too early), so a
 # case claim with one of them is retried at the next refresh like a 5xx.
 CASE_RETRY = {408, 419, 425}
+# Our choice: Kick lists closed campaigns for 30 days (docs.kick.com drops FAQ), so a failed
+# claim on an expired one is retried at most this often (seconds).
+EXPIRED_CLAIM_RETRY = 3600
 
 
 def idle_text(reasons: set[str]) -> str:
@@ -135,6 +139,8 @@ class Miner:
         self._known_ids: set[str] | None = None  # campaign ids of earlier refreshes
         self.claims = self._load_claims()
         self._claim_warned: set[tuple[str, str]] = set()
+        self._claim_next: dict[tuple[str, str], float] = {}  # expired: no retry before (monotonic)
+        self._claim_final: set[tuple[str, str]] = set()  # (campaign, reward) refused after expiry
         self._reselect = False
         self._cookie_lock = asyncio.Lock()  # accept_cookies callers must not interleave
         self._wake = asyncio.Event()
@@ -157,7 +163,7 @@ class Miner:
         self.session_check = ""  # the last daily check's log text
         self.daily_left: int | None = None  # watch minutes the daily reward still needs
         self._daily_until: datetime | None = None  # end of the period daily_left belongs to
-        self._daily_pair: tuple[int, int] | None = None  # (progress, threshold) last logged
+        self._daily_pair: tuple[int, int] | None = None  # (30-minute step, threshold) last logged
         self._daily_next = 0  # where the next daily fallback search starts in the categories
         self._daily_slug: str | None = None  # the daily fallback channel last logged
         self._daily_no_category = ""  # UTC day "no category" was logged
@@ -462,7 +468,24 @@ class Miner:
         if ids:  # an empty answer must not turn every later campaign into a new one
             self._known_ids = (self._known_ids or set()) | ids
 
-    def _announce_watching(self, target) -> None:
+    def _also_counts(self, target: Target) -> list[str]:
+        """Other open campaigns of the target's game the channel may also count for: Kick credits
+        every campaign running on the watched channel (docs.kick.com drops FAQ), not seen live."""
+        slug = target.channel.slug.lower()
+        return [
+            c.name
+            for c in eligible(
+                self.campaigns,
+                set(self.settings.disabled_campaigns),
+                self.now(),
+                ignored=self._ignored(),
+            )
+            if c.id != target.campaign.id
+            and c.category_id == target.campaign.category_id
+            and (not c.channels or slug in {s.lower() for s in c.channels})
+        ]
+
+    def _announce_watching(self, target, also: list[str]) -> None:
         channel, campaign = target.channel, target.campaign
         text = escape(channel.name or channel.slug)
         if channel.title:
@@ -476,6 +499,7 @@ class Miner:
                 ("Campaign", escape(campaign.name)),
                 ("Reward", escape(target.reward.name)),
                 ("Viewers", "" if channel.viewers is None else str(channel.viewers)),
+                ("May also count for", ", ".join(escape(n) for n in also)),
             ],
             url=f"https://kick.com/{quote(channel.slug)}",
             image=self.thumbnail or channel.thumbnail,
@@ -562,7 +586,7 @@ class Miner:
             and c.threshold > c.progress
         ]
         if not need:
-            self.daily_left = self._daily_until = None
+            self.daily_left = self._daily_until = self._daily_pair = None
             return
         left, best = max(need, key=lambda n: n[0])
         now = self.now()
@@ -570,11 +594,14 @@ class Miner:
         end = best.period_end or (now + timedelta(days=1)).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
+        if end != self._daily_until:
+            self._daily_pair = None  # a new period logs its first reading
         self.daily_left, self._daily_until = left, end
-        pair = (best.progress, best.threshold)
-        if pair != self._daily_pair:
-            self._daily_pair = pair
-            log.info("Daily reward: %d/%d min", *pair)
+        # One line per 30-minute step: the dashboard health line shows every reading.
+        step = (best.progress // 30, best.threshold)
+        if step != self._daily_pair:
+            self._daily_pair = step
+            log.info("Daily reward: %d/%d min", best.progress, best.threshold)
 
     def _expire_daily(self) -> None:
         """Drop daily_left once its period is over."""
@@ -642,33 +669,54 @@ class Miner:
         )
 
     async def _claim(self, retry_unlinked: bool = True) -> None:
-        for campaign, reward in to_claim(self.campaigns, self._ignored()):
-            if not retry_unlinked and (
-                campaign.connect_url or (campaign.id, reward.id) in self._claim_warned
-            ):
+        claimable = to_claim(self.campaigns, self._ignored(), self.settings.disabled_campaigns)
+        for campaign, reward in claimable:
+            key = (campaign.id, reward.id)
+            if key in self._claim_final or self._claim_next.get(key, 0) > self.monotonic():
+                continue
+            if not retry_unlinked and (campaign.connect_url or key in self._claim_warned):
                 continue  # unlinked or refused: the pass after each refresh retries it
             result = await self.api.claim(campaign, reward)
             if result.ok:
                 reward.claimed = True
                 campaign.connect_url = ""
                 self._report_claim(campaign, reward)
-            elif link := result.connect_url or (result.status == 400 and campaign.link_url):
-                # Kick answers an unlinked claim with a bare 400; the campaign list holds the link.
-                if campaign.connect_url != link:
-                    log.info("Link your account to claim %s (%s)", campaign.name, result.message)
-                campaign.connect_url = link
-                text = (
-                    f"{escape(campaign.name)}: link your "
-                    f"{escape(campaign.organization or 'sponsor')} account to claim "
-                    f"{escape(reward.name)}"
-                )
-                if url := _http_url(link):
-                    text += f"\n{url}"
-                self.discord.notify("needs_link", text, campaign.id)
             else:
-                if (campaign.id, reward.id) not in self._claim_warned:
-                    self._claim_warned.add((campaign.id, reward.id))
-                    log.warning("Could not claim %s: %s", reward.name, result.message)
+                self._claim_failed(campaign, reward, result)
+
+    def _claim_failed(self, campaign: Campaign, reward: Reward, result: ClaimResult) -> None:
+        """Ask for an account link, or warn once; an expired campaign also limits its retries."""
+        key = (campaign.id, reward.id)
+        if campaign.status == "expired":
+            self._claim_next[key] = self.monotonic() + EXPIRED_CLAIM_RETRY
+        if link := result.connect_url or (
+            result.status == 400 and campaign.status == "active" and campaign.link_url
+        ):
+            # Kick answers an unlinked claim with a bare 400; the campaign list holds the link.
+            # Not for an expired campaign: past the grace period a 400 is a plain refusal.
+            if campaign.connect_url != link:
+                log.info("Link your account to claim %s (%s)", campaign.name, result.message)
+            campaign.connect_url = link
+            text = (
+                f"{escape(campaign.name)}: link your "
+                f"{escape(campaign.organization or 'sponsor')} account to claim "
+                f"{escape(reward.name)}"
+            )
+            if url := _http_url(link):
+                text += f"\n{url}"
+            self.discord.notify("needs_link", text, campaign.id)
+        else:
+            if key not in self._claim_warned:
+                self._claim_warned.add(key)
+                log.warning("Could not claim %s: %s", reward.name, result.message)
+            if (
+                campaign.status == "expired"
+                and not campaign.connect_url  # a link asked while active: the user may link
+                and 400 <= result.status < 500
+                and result.status not in {401, 403, 429, *CASE_RETRY}
+            ):
+                # Kick lists closed campaigns for 30 days: a refusal is not sent again.
+                self._claim_final.add(key)
 
     async def _stop_watch(self) -> None:
         task, self._watch_task, self._watch = self._watch_task, None, None
@@ -781,12 +829,14 @@ class Miner:
             pick = (self.settings.channel_overrides.get(target.campaign.id) or "").lower()
             followed = slug in {f.lower() for f in self.followed}
             why = " (your pick)" if slug == pick else " (followed)" if followed else ""
+            if also := self._also_counts(target):
+                why += f", may also count for {', '.join(also)}"
             log.info("Watching %s for %s%s", target.channel.slug, target.campaign.name, why)
             try:
                 self.thumbnail = await self.api.stream_thumbnail(target.channel.slug)
             except KickError as error:  # AuthError too: an optional picture never ends the session
                 log.debug("Stream thumbnail failed: %s", type(error).__name__)
-            self._announce_watching(target)
+            self._announce_watching(target, also)
         self.channels, self.channels_at = self._channel_rows(target, seen), self.now()
         self._set("watching")
         await self._poll_watch()

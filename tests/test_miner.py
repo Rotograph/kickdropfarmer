@@ -263,6 +263,96 @@ async def test_claims_done_rewards_once(tmp_path):
     assert api.claims == [("c1", "r1")]
 
 
+def expired_miner(tmp_path, result, rewards=1):
+    """An expired campaign with `rewards` done, unclaimed rewards; Kick answers every claim with
+    `result`. Returns the miner, the claim calls and the Discord messages."""
+    campaign = camp(
+        "e1",
+        -2,
+        status="expired",
+        rewards=[Reward(f"e1-r{i}", f"R{i}", "", 60, 1.0) for i in range(rewards)],
+    )
+    campaign.link_url = "https://drops.example"
+    miner = build(tmp_path, FakeAPI([]))
+    miner.campaigns = [campaign]
+    calls, sent = [], []
+
+    async def claim(c, r):
+        calls.append(r.id)
+        return result
+
+    miner.api.claim = claim
+    miner.discord.notify = lambda event, text, key="", **kw: sent.append((event, key))
+    return miner, calls, sent
+
+
+async def test_expired_campaign_reward_is_claimed_and_reported(tmp_path):
+    miner, calls, sent = expired_miner(tmp_path, ClaimResult(True))
+    await miner._claim()
+    assert calls == ["e1-r0"] and miner.campaigns[0].rewards[0].claimed
+    assert [c["reward"] for c in miner.claims] == ["R0"]
+
+
+async def test_bare_400_on_an_expired_campaign_is_a_refusal_not_a_link(tmp_path, caplog):
+    # Past the grace period a sponsor claim plausibly answers 400: no "link your account".
+    result = ClaimResult(False, message="Kick request failed with HTTP 400", status=400)
+    miner, calls, sent = expired_miner(tmp_path, result)
+    with caplog.at_level("INFO", logger="src.miner"):
+        await miner._claim()
+        await miner._claim()  # the pass after the next refresh
+    assert calls == ["e1-r0"]  # final: never sent again
+    assert miner.campaigns[0].connect_url == "" and not sent
+    messages = [r.getMessage() for r in caplog.records]
+    assert messages.count("Could not claim R0: Kick request failed with HTTP 400") == 1
+    assert not any("Link your account" in m for m in messages)
+
+
+@pytest.mark.parametrize(
+    ("status", "attempts"), [(404, 1), (422, 1), (500, 2), (429, 2), (419, 2), (403, 2), (0, 2)]
+)
+async def test_expired_claim_refusal_is_final_only_for_a_plain_4xx(tmp_path, status, attempts):
+    # Other failures retry, but at most once an hour: Kick lists closed campaigns for 30 days.
+    miner, calls, _ = expired_miner(tmp_path, ClaimResult(False, message="no", status=status))
+    await miner._claim()
+    miner.clock[0] += 3000
+    await miner._claim()
+    assert len(calls) == 1
+    miner.clock[0] += 601
+    await miner._claim()
+    assert len(calls) == attempts
+
+
+async def test_a_link_asked_before_expiry_is_still_retried_in_the_grace_period(tmp_path):
+    # Active: a bare 400 asks for a link. Expired: still unlinked (400), then linked (ok).
+    result = ClaimResult(False, message="Kick request failed with HTTP 400", status=400)
+    miner, calls, _ = expired_miner(tmp_path, result)
+    campaign = miner.campaigns[0]
+    campaign.status = "active"
+    await miner._claim()
+    assert campaign.connect_url == "https://drops.example"
+    campaign.status = "expired"
+    await miner._claim()
+
+    async def linked(c, r):
+        calls.append(r.id)
+        return ClaimResult(True)
+
+    miner.api.claim = linked
+    await miner._claim()  # within the hour: not sent
+    assert len(calls) == 2
+    miner.clock[0] += 3601
+    await miner._claim()
+    assert calls == ["e1-r0"] * 3 and campaign.rewards[0].claimed and campaign.connect_url == ""
+
+
+async def test_explicit_link_on_expired_campaigns_gives_one_message_per_campaign(tmp_path):
+    miner, calls, sent = expired_miner(tmp_path, ClaimResult(False, "https://link"), rewards=3)
+    await miner._claim()
+    assert len(calls) == 3
+    assert {key for _, key in sent} == {"e1"} and {event for event, _ in sent} == {"needs_link"}
+    assert miner.campaigns[0].connect_url == "https://link"
+
+
 async def test_needs_link_sets_connect_url(tmp_path):
     api = FakeAPI([camp("c1")])
     api.progress_minutes = {"c1-r": 1.0}
@@ -2135,6 +2225,36 @@ async def test_the_browser_fallback_does_not_log_watching_again(tmp_path, caplog
     assert lines == ["Watching a for c1 (followed)"]  # the fake follows "a"
 
 
+async def test_the_watching_line_names_the_campaigns_the_channel_may_also_count_for(
+    tmp_path, caplog
+):
+    hood = [Reward("c6-r", "Hood", "", 60)]
+    campaigns = [
+        camp("c1", 2),
+        camp("c2"),
+        camp("c3", channels=()),  # category-wide: the stream is in its game
+        camp("c4"),  # disabled
+        camp("c5", category=8),  # another game
+        camp("c6", rewards=hood),  # only ignored rewards left
+        camp("c7", channels=("b",)),  # another channel
+    ]
+    api = FakeAPI(campaigns)
+    miner = build(tmp_path, api)
+    miner.settings.disabled_campaigns = ["c4"]
+    miner.settings.ignored_rewards = ["hood"]
+    sent = []
+    miner.discord.notify = lambda event, text, key="", **kw: sent.append((event, kw))
+    with caplog.at_level("INFO", logger="src.miner"):
+        async with running(miner):
+            await until(lambda: miner.state == "watching")
+            miner._reselect = True  # a new pick on the same watch logs nothing
+            await asyncio.sleep(0.3)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Watching ")]
+    assert lines == ["Watching a for c1 (followed), may also count for c2, c3"]
+    fields = [dict(kw["fields"]) for event, kw in sent if event == "watching"]
+    assert fields[0]["May also count for"] == "c2, c3"
+
+
 async def test_the_watching_line_says_why_the_channel_was_chosen(tmp_path, caplog):
     channels = {s: ChannelInfo(s, 1, 2, True, [7]) for s in ("a", "b", "c")}
     api = FakeAPI([camp("c1", channels=("a", "b", "c"))], channels)
@@ -3698,18 +3818,38 @@ async def test_daily_left_is_the_largest_need_of_an_in_progress_daily(tmp_path, 
     assert miner.daily_left == left
 
 
-async def test_daily_progress_is_logged_once_per_change(tmp_path, caplog):
+@pytest.mark.parametrize(
+    ("readings", "logged"),
+    [
+        # one line per 30-minute step; repeats and a failed read add nothing
+        ([(10, 60), (10, 60), (20, 60), "error", (20, 60)], ["10/60"]),
+        (
+            [(0, 180), (6, 180), (12, 180), (30, 180), (36, 180), (61, 180)],
+            ["0/180", "30/180", "61/180"],
+        ),
+        ([(12, 60), (12, 120)], ["12/60", "12/120"]),  # a new threshold logs
+        # a finished daily leaves the list; the next day's first reading logs again
+        ([(170, 180), "none", (5, 180)], ["170/180", "5/180"]),
+        # a new period end logs its first reading even within the same step
+        ([(12, 180), ("next", 3, 180)], ["12/180", "3/180"]),
+    ],
+)
+async def test_daily_progress_is_logged_per_step_and_period(tmp_path, caplog, readings, logged):
     miner, api = daily_miner(tmp_path)
     with caplog.at_level("INFO", logger="src.miner"):
-        for progress in (10, 10, 20, 20, 20):
-            api.challenge_items = [daily(progress=progress)]
+        for reading in readings:
+            api.challenge_error = KickError(500) if reading == "error" else None
+            if reading == "none":
+                api.challenge_items = []
+            elif reading != "error" and reading[0] == "next":
+                api.challenge_items = [
+                    daily(progress=reading[1], threshold=reading[2], ends_at="2026-10-17T00:00:00Z")
+                ]
+            elif reading != "error":
+                api.challenge_items = [daily(progress=reading[0], threshold=reading[1])]
             await miner._open_cases()
-        api.challenge_error = KickError(500)
-        await miner._open_cases()
-        api.challenge_error = None
-        await miner._open_cases()
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Daily reward:")]
-    assert lines == ["Daily reward: 10/60 min", "Daily reward: 20/60 min"]
+    assert lines == [f"Daily reward: {text} min" for text in logged]
 
 
 @pytest.mark.parametrize(

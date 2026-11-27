@@ -1,3 +1,4 @@
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -9,6 +10,7 @@ from src.kick.models import Campaign, ChannelInfo, LiveChannel, Reward
 
 FAILED_COOLDOWN = 600  # seconds a failed channel is skipped
 FOLLOWED_EXTRA = 10  # followed channels outside the category results that get a lookup
+STACK_EXTRA = 3  # channels of other campaigns' lists outside the category results that get one
 REFUSED = {403, 429}  # statuses that end a pick instead of skipping one channel
 # Absorbs progress up to a poll or two old at a pick.
 # can_finish and finish_info share it, so the queue, the card and Discord agree.
@@ -120,12 +122,16 @@ def eligible(  # noqa: PLR0917
 
 
 def to_claim(
-    campaigns: list[Campaign], ignored: frozenset[str] | set[str] = frozenset()
+    campaigns: list[Campaign],
+    ignored: frozenset[str] | set[str] = frozenset(),
+    disabled: frozenset[str] | set[str] | list[str] = frozenset(),
 ) -> list[tuple[Campaign, Reward]]:
+    # Kick keeps finished rewards claimable under Expired until the grace period ends
+    # (docs.kick.com drops FAQ). A disabled active campaign is still claimed, an expired one not.
     return [
         (c, r)
         for c in campaigns
-        if c.status == "active"
+        if c.status == "active" or (c.status == "expired" and c.id not in disabled)
         for r in c.rewards
         if r.done and not r.claimed and reward_key(r.name) not in ignored
     ]
@@ -143,12 +149,22 @@ def candidate_order(  # noqa: PLR0917
     blocked: frozenset[str] | set[str],
     is_cooling: Callable[[str], bool],
     current: str | None = None,
+    *,
+    stack: Mapping[str, int] = {},
 ) -> list[str]:
     """Override, followed candidates, followed extras (category campaigns), the rest; blocked
     dropped. `current`, the running watch's slug, goes first within its own group, so a
-    category list re-sorted by viewers does not move the watch."""
+    category list re-sorted by viewers does not move the watch.
+
+    `stack`: lower-case slug -> how many other campaigns list it. Within each group a slug
+    that counts for more campaigns comes first (Kick credits every campaign on the watched
+    channel); a category campaign also tries up to STACK_EXTRA of them outside its results."""
     fav = {f.lower() for f in followed}
     key = (current or "").lower()
+
+    def rank(group: list[str]) -> list[str]:
+        return sorted(group, key=lambda s: -stack.get(s.lower(), 0))  # stable: viewers stay
+
     own = [s for s in slugs if s.lower() not in blocked]
     own_lower = {s.lower() for s in own}
     head = []
@@ -165,13 +181,28 @@ def candidate_order(  # noqa: PLR0917
     if key in pool:  # a current followed extra takes one of the FOLLOWED_EXTRA slots
         pool.remove(key)
         pool.insert(0, key)
-    followed_part = [*(s for s in own if s.lower() in fav), *pool[:FOLLOWED_EXTRA]]
+    followed_part = rank([*(s for s in own if s.lower() in fav), *pool[:FOLLOWED_EXTRA]])
+    extras = (
+        []
+        if campaign.channels
+        else sorted(
+            (
+                s
+                for s in stack
+                if s not in own_lower and s not in fav and s not in blocked and not is_cooling(s)
+            ),
+            # a current extra keeps its slot, as in the followed pool
+            # shortcut: capped and sorted, list channels past the third are never tried; upgrade
+            # with a rotating start like Miner._idle_next if long partner lists matter.
+            key=lambda s: (s != key, -stack[s], s),
+        )[:STACK_EXTRA]
+    )
 
     def lead(group: list[str]) -> list[str]:
         return [s for s in group if s.lower() == key] + group
 
     ordered, seen = [], set(blocked)
-    for slug in [*head, *lead(followed_part), *lead(own)]:
+    for slug in [*head, *lead(followed_part), *lead(rank([*own, *extras]))]:
         if slug.lower() not in seen:
             seen.add(slug.lower())
             ordered.append(slug)
@@ -292,8 +323,25 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
             if current is not None and current.campaign.id == campaign.id
             else None
         )
+        tier = can_finish(campaign, now, ignored)
+        stack = Counter(
+            slug
+            for other in ordered
+            if other is not campaign
+            and other.channels
+            and other.category_id == campaign.category_id
+            and can_finish(other, now, ignored) == tier
+            for slug in {s.lower() for s in other.channels}
+        )
         candidates = candidate_order(
-            campaign, slugs, overrides.get(campaign.id), followed, blocked, is_cooling, running
+            campaign,
+            slugs,
+            overrides.get(campaign.id),
+            followed,
+            blocked,
+            is_cooling,
+            running,
+            stack=stack,
         )
         if scan:
             candidates = [s for s in candidates if s.lower() in fav or s.lower() == pick]

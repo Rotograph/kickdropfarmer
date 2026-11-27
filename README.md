@@ -24,9 +24,9 @@ It uses Kick's unofficial web endpoints and viewer protocol, which can change wi
 
 ## How it works
 
-Every 5 minutes the miner reloads the list of campaigns and picks what to watch. Every 2 minutes it reads your drop progress and claims every reward that has unlocked.
+Every 5 minutes the miner reloads the list of campaigns and picks what to watch. Every 2 minutes it reads your drop progress and claims every reward that has unlocked. A reward that finished just before its campaign ended is still claimed while Kick lists the campaign as expired (Kick's grace period), unless you disabled that campaign. This follows Kick's description and has not been seen in a live run yet. A claim refused for an expired campaign with a client error is not sent again while the miner runs, unless the miner already asked you to link your account for it; other failures are retried at most once an hour.
 
-It watches one channel at a time, in one of two ways:
+It watches one channel at a time. Kick's drops FAQ says only one stream counts toward your progress, so a second channel would earn nothing. The same FAQ says a channel that runs several campaigns adds watch time to all of them at once; the miner uses that when it picks a channel (see below). It watches in one of two ways:
 
 1. Viewer websocket (the default). The miner opens the same connection Kick's video player uses, without loading any video, so it uses almost no CPU.
 2. Browser fallback. If progress has not moved for 10 minutes, the miner opens the channel in Chromium on a virtual screen. If that also earns nothing for 10 minutes, it skips the channel for 10 minutes and picks another one.
@@ -47,6 +47,8 @@ A campaign that is passed over says why on its card: no live channel, its channe
 ### Which channel it watches
 
 Within a campaign the miner tries your own pick first, then channels you follow on Kick, then all other live channels. A campaign with its own channel list only uses channels on that list. A campaign without one uses the 24 most watched live channels in its category, plus up to 10 of your followed channels that are not among them. The channel being watched stays first within its group at every refresh while it is still live, so a change in viewer counts does not move the watch.
+
+Within each group, a channel that is also on the channel list of other campaigns of the same game comes first (the more campaigns, the earlier), so one stream can fill several campaigns. Only campaigns that can finish equally well count. A campaign without a list also checks up to 3 such channels that are not among the 24. The log line then reads `Watching <channel> for <campaign>, may also count for <other campaigns>`. That the other campaigns gain minutes this way is Kick's description, not yet seen in a live run.
 
 ### Session renewal
 
