@@ -56,6 +56,18 @@ def _retry_after(response: Any) -> float | None:
     return max(0.0, seconds) if math.isfinite(seconds) else None
 
 
+def _open(more: dict | None = None) -> AsyncSession:
+    return AsyncSession(
+        impersonate="chrome",
+        timeout=(5, 15),  # connect, read
+        max_clients=6,
+        max_redirects=5,
+        curl_share=CurlShare(dns=True, ssl_session=True),
+        # libcurl counts the unpacked bytes and fails the request like a network error.
+        curl_options={CurlOpt.MAXFILESIZE_LARGE: MAX_BODY_BYTES, **(more or {})},
+    )
+
+
 class KickHTTP:
     def __init__(
         self,
@@ -67,15 +79,10 @@ class KickHTTP:
         rate_limit: int = RATE_LIMIT,
     ):
         self.token = token
-        self.session = session or AsyncSession(
-            impersonate="chrome",
-            timeout=(5, 15),  # connect, read
-            max_clients=6,
-            max_redirects=5,
-            curl_share=CurlShare(dns=True, ssl_session=True),
-            # libcurl counts the unpacked bytes and fails the request like a network error.
-            curl_options={CurlOpt.MAXFILESIZE_LARGE: MAX_BODY_BYTES},
-        )
+        self.session = session or _open()
+        # libcurl itself sends a request again, a POST too, when a reused connection closes without
+        # an answer, so a POST that may go out only once gets a new connection.
+        self._once = session or _open({CurlOpt.FRESH_CONNECT: 1})
         self.sleep = sleep
         self.jitter = jitter
         self._starts = deque([-math.inf] * rate_limit, maxlen=rate_limit)  # last request times
@@ -122,11 +129,12 @@ class KickHTTP:
         status, text, wait = 0, "", None
         slept_pause = False
         attempts = ATTEMPTS if retry else 1
+        session = self.session if retry or method == "GET" else self._once
         for attempt in range(attempts):
             await self._throttle(pause=not slept_pause)
             slept_pause = False
             try:
-                response = await self.session.request(method, url, headers=headers, json=body)
+                response = await session.request(method, url, headers=headers, json=body)
             except RequestException:  # network failure; anything else is a bug and must propagate
                 status, text, wait = 0, "", None
             else:
@@ -169,3 +177,5 @@ class KickHTTP:
 
     async def close(self) -> None:
         await self.session.close()
+        if self._once is not self.session:
+            await self._once.close()

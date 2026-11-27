@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import gzip
 import json
 from datetime import UTC, datetime, timedelta
@@ -324,6 +325,36 @@ async def test_default_session_settings():
     assert (session.timeout, session.max_clients, session.max_redirects) == ((5, 15), 6, 5)
     assert isinstance(session._share, CurlShare)
     await http.close()
+
+
+@pytest.mark.parametrize(("retry", "arrived"), [(True, 2), (False, 1)])
+async def test_a_post_without_retry_leaves_this_machine_once(retry, arrived):
+    # libcurl itself resends on a reused connection that closes without an answer: a claim could go out twice.
+    posts = []
+
+    async def serve(reader, writer):
+        while line := await reader.readline():
+            size = 0
+            while (header := await reader.readline()).strip():
+                if header.lower().startswith(b"content-length:"):
+                    size = int(header.split(b":")[1])
+            await reader.readexactly(size)
+            if line.startswith(b"POST"):
+                posts.append(line)
+                if len(posts) == 1:
+                    break
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            await writer.drain()
+        writer.close()
+
+    http = KickHTTP(lambda: None, sleep=no_sleep)
+    async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+        await http.get_json(url)  # opens the connection a POST would reuse
+        with contextlib.suppress(KickError):
+            await http.post_json(url, {"amount": 10}, retry=retry)
+        await http.close()
+    assert len(posts) == arrived
 
 
 async def test_a_long_error_body_is_cut():
