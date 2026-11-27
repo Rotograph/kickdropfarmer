@@ -1,13 +1,16 @@
 import asyncio
 import json
 import re
+import socket
+from types import SimpleNamespace
 
 import pytest
 from aiohttp import WSMsgType, web
-from curl_cffi import CurlError
+from curl_cffi import CurlError, CurlOpt
+from curl_cffi.requests import AsyncSession
 
 import src.kick.viewer as viewer
-from src.kick.http import KickError
+from src.kick.http import AuthError, KickError
 from src.kick.models import ChannelInfo
 from src.kick.viewer import ViewerWatch, handshake_frame, ping_frame, watch_frame
 
@@ -371,3 +374,218 @@ async def test_a_connection_that_answers_pings_is_kept():
     await runner.cleanup()
     assert seen["connections"] == 1
     assert [m["type"] for m in received].count("ping") >= 3
+
+
+CHANNEL = ChannelInfo("s", 5, 9, True, [7])
+
+
+class FailingAPI(FakeAPI):
+    def __init__(self, error):
+        super().__init__()
+        self.error = error
+
+    async def viewer_token(self):
+        await super().viewer_token()
+        raise self.error
+
+
+async def test_a_dead_session_token_ends_the_watch():
+    api, lost = FailingAPI(AuthError(401)), []
+    watch = ViewerWatch(api, CHANNEL, backoff_start=0.01, on_lost=lambda: lost.append(1))
+    with pytest.raises(AuthError):
+        await asyncio.wait_for(watch.run(), 5)
+    assert (api.tokens, lost) == (1, [])
+
+
+@pytest.mark.parametrize("api", [FailingAPI(KickError(403)), FakeAPI()])
+async def test_a_failed_token_or_connect_is_retried_but_nothing_was_lost(api):
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        url = f"ws://127.0.0.1:{free.getsockname()[1]}/ws"  # nobody listens once it is closed
+    lost = []
+    watch = ViewerWatch(api, CHANNEL, url=url, backoff_start=0.01, on_lost=lambda: lost.append(1))
+    task = asyncio.create_task(watch.run())
+    async with asyncio.timeout(5):
+        while api.tokens < 3:
+            await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert lost == []
+
+
+async def test_reconnects_reuse_one_session():
+    sessions, connections = [], []
+
+    def factory():
+        # One handle, as in the default session: a reconnect needs the handle of the lost one back.
+        sessions.append(AsyncSession(impersonate="chrome", max_clients=1))
+        return sessions[-1]
+
+    runner, url = await close_server(connections, after_initial_frames=False)
+    watch = ViewerWatch(FakeAPI(), CHANNEL, url=url, backoff_start=0.01, session_factory=factory)
+    task = asyncio.create_task(watch.run())
+    async with asyncio.timeout(5):
+        while len(connections) < 4:
+            await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    await runner.cleanup()
+    assert connections[:4] == ["tok1", "tok2", "tok3", "tok4"]  # still a fresh token each time
+    assert len(sessions) == 1
+
+
+async def test_default_session_settings():
+    session = ViewerWatch(FakeAPI(), CHANNEL).session_factory()
+    assert session.impersonate == "chrome"
+    assert (session.timeout, session.max_clients) == ((10, 20), 1)
+    assert session.curl_options[CurlOpt.LOW_SPEED_TIME] == 20
+    await session.close()
+
+
+async def test_an_unanswered_upgrade_is_given_up(monkeypatch):
+    monkeypatch.setattr(viewer, "READ_TIMEOUT", 1)
+    connections, lost = [], []
+    server = await asyncio.start_server(  # takes the upgrade request, never answers it
+        lambda _, writer: connections.append(writer), "127.0.0.1", 0
+    )
+    url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/ws"
+    watch = ViewerWatch(
+        FakeAPI(), CHANNEL, url=url, backoff_start=0.01, on_lost=lambda: lost.append(1)
+    )
+    task = asyncio.create_task(watch.run())
+    try:
+        async with asyncio.timeout(5):
+            while len(connections) < 2:
+                await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+        for writer in connections:  # frees the worker thread of a connect that still waits
+            writer.close()
+        server.close()
+        await asyncio.gather(task, return_exceptions=True)
+    assert lost == []
+
+
+async def test_the_upgrade_limit_does_not_end_a_quiet_connection(monkeypatch):
+    monkeypatch.setattr(viewer, "READ_TIMEOUT", 1)
+    runner, url, seen = await fake_server([])  # answers the upgrade, then never sends a frame
+    await watch_for(url, 2.5, silence_timeout=60)
+    await runner.cleanup()
+    assert seen["connections"] == 1
+
+
+async def test_an_oversized_frame_drops_the_connection(caplog):
+    caplog.set_level("INFO", logger="src.kick.viewer")
+    for size, connections in ((65536, 1), (65537, 2)):
+        caplog.clear()
+        runner, url, seen = await fake_server([], send=["x" * size])
+        watch = ViewerWatch(FakeAPI(), CHANNEL, url=url, backoff_start=0.01)
+        task = asyncio.create_task(watch.run())
+        await asyncio.sleep(0.5)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await runner.cleanup()
+        assert min(seen["connections"], 2) == connections
+        assert ("connection lost" in caplog.text) == (connections == 2)
+
+
+async def test_the_reconnect_wait_is_jittered_and_the_log_shows_the_plain_backoff(
+    monkeypatch, caplog
+):
+    asked = []
+    monkeypatch.setattr(viewer, "jittered", lambda *args: asked.append(args) or 0)
+    caplog.set_level("INFO", logger="src.kick.viewer")
+    api = FailingAPI(KickError(403))
+    for options, jitter in (({}, 0.15), ({"jitter": 0}, 0)):
+        asked.clear()
+        api.tokens = 0
+        task = asyncio.create_task(ViewerWatch(api, CHANNEL, **options).run())
+        async with asyncio.timeout(5):
+            while api.tokens < 4:
+                await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert asked[:3] == [(5, jitter), (10, jitter), (20, jitter)]
+    lines = [r.getMessage().split(", ")[1] for r in caplog.records[:3]]
+    assert lines == ["retrying in 5s", "retrying in 10s", "retrying in 20s"]
+
+
+class Stop(Exception):
+    pass
+
+
+async def sent_frames(monkeypatch, *, until, early=0.0, stall=None):
+    """(second, type) of each frame `_send` sends on a fake clock: every send costs 50 ms, a sleep
+    ends `early`, and the `stall`th frame takes 30 s."""
+    start = now = 1000.1
+    sent = []
+
+    async def sleep(seconds):
+        nonlocal now
+        now += max(0, seconds - early)
+        if now - start > until:
+            raise Stop
+
+    class Socket:
+        async def send_str(self, frame):
+            nonlocal now
+            sent.append((round(now - start, 2), json.loads(frame)["type"]))
+            now += 30 if len(sent) == stall else 0.05
+
+    monkeypatch.setattr(viewer, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(viewer, "asyncio", SimpleNamespace(sleep=sleep))
+    with pytest.raises(Stop):
+        await ViewerWatch(FakeAPI(), CHANNEL)._send(Socket())
+    return sent
+
+
+@pytest.mark.parametrize("early", [0, 0.01])  # an event loop may wake a timer slightly early
+async def test_frames_keep_to_the_clock(monkeypatch, early):
+    sent = await sent_frames(monkeypatch, until=1865, early=early)
+    at = {kind: [t for t, k in sent if k == kind] for _, kind in sent}
+    assert at["ping"] == pytest.approx([6 + 12 * n for n in range(155)], abs=0.2)
+    assert at["channel_handshake"] == pytest.approx([12 * n for n in range(156)], abs=0.2)
+    assert at["user_event"] == pytest.approx([60 * n for n in range(32)], abs=0.2)
+
+
+async def test_a_stalled_send_is_not_followed_by_a_burst(monkeypatch):
+    sent = await sent_frames(monkeypatch, until=80, stall=3)  # the first ping, at 6 s
+    assert [t for t, _ in sent[2:8]] == pytest.approx([6, 36, 42, 48, 54, 60], abs=0.2)
+    assert sent[8] == (pytest.approx(60, abs=0.2), "user_event")  # the watch frame is not late
+
+
+class Frames:
+    def __init__(self, *frames):
+        self.frames = list(frames)
+
+    async def recv(self):
+        if not self.frames:
+            raise ConnectionResetError
+        return self.frames.pop(0), 1
+
+
+async def parsed_frames(monkeypatch, *frames):
+    parsed, parse = [], viewer.frame_type
+    monkeypatch.setattr(viewer, "frame_type", lambda data, f: parsed.append(data) or parse(data, f))
+    watch = ViewerWatch(FakeAPI(), CHANNEL)
+    with pytest.raises(ConnectionResetError):
+        await watch._drain(Frames(*frames))
+    assert watch.silent_for() is not None  # a frame that is not parsed still counts as life
+    return parsed
+
+
+async def test_a_repeated_pong_is_not_parsed_again(monkeypatch, caplog):
+    monkeypatch.setattr(viewer, "_frame_types_logged", set())
+    caplog.set_level("INFO", logger="src.kick.viewer")
+    pong, other = b'{"type":"pong"}', b'{"type":"pong2","data":"pong"}'
+    assert await parsed_frames(monkeypatch, pong, pong, other, pong, pong) == [pong, other]
+    assert [r.getMessage()[24:] for r in caplog.records] == ["pong", "pong2"]
+
+
+async def test_frames_are_not_parsed_once_enough_types_are_logged(monkeypatch, caplog):
+    monkeypatch.setattr(viewer, "_frame_types_logged", set())
+    caplog.set_level("INFO", logger="src.kick.viewer")
+    frames = [json.dumps({"type": f"t{n}"}).encode() for n in range(25)]
+    assert await parsed_frames(monkeypatch, *frames) == frames[:20]
+    assert len(caplog.records) == 20
+    assert await parsed_frames(monkeypatch, b'{"type":"new"}') == []

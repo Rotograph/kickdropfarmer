@@ -1,5 +1,69 @@
 # Changelog
 
+## 2.9.0
+
+### Mining
+- A campaign whose own channels are all blocked no longer counts in the plan. It is gone from the queue, gets no at-risk or will-not-finish message, and is not named as the cause in the at-risk message of another campaign. Its card says that all its channels are blocked, also while another campaign is being mined.
+- A live channel that Kick sends without a numeric id counts as offline. Before, it could stop the miner and restart the container in a loop.
+- With several campaigns open: when Kick answers "too many requests" while the miner goes through a campaign's own channel list, that list is skipped for 10 minutes and the other campaigns are tried. Before, the next pass could get stuck on the same list again.
+- Followed channels that Kick reports as offline no longer use up the extra lookups, so a live one further down the list gets its turn.
+- A seasonal case such as the Christmas Reward Case is opened once per daily window instead of once per event. The miner used to key it on the event's end date, so after the first open (or one refusal) it waited for a container restart. The `window` field comes from Kick's web code and has not been seen in a live reply yet.
+- Kick's featured case counts toward the watch minutes from the start, like the daily reward. Before, it counted only after its progress rose during a watch. An event crate (one with an event period) that stays flat on two fallback channels is left until it moves or its next daily period starts, also when Kick marks it daily; the plain daily reward is never left. A case whose period has already ended no longer stops the watch-minute fallback for the others.
+- Two full channel stalls (websocket plus fallback browser) at the same watched minutes hold that campaign for up to 6 hours, capped so it still gets a final chance before it ends. New minutes or Reload clear the hold.
+- Finishing one tier of a multi-tier campaign keeps the running watch open on the same channel instead of restarting the viewer connection or fallback browser.
+- Polls no longer overrun the 5-minute refresh interval, and local campaign checks run before asking Kick for the channel state.
+- Active unlinked or refused claims back off from 5 minutes up to 1 hour (Reload or a manual claim on kick.com clears the wait). A 403 or 429 ends that claim pass without blocking later rewards while idle.
+- Pinned channel overrides work when you follow nobody, and a watched channel that slips below the top 24 streams stays watched while it is live.
+- Zero-minute rewards are skipped during target selection. The daily case fallback tries up to three empty categories per pass, rotates categories after a stall, and sleeps wake early for campaign start or end times and expiring cooldowns.
+- Signing out or switching accounts clears cached follows, points, cases, campaigns and cooldowns. Long-running caches and Discord history keys are pruned over time, and channel overrides keep the newest 200 entries across restarts.
+- Claim history files that fail to read with an I/O error stay untouched instead of being overwritten on the next claim, and failed saves retry on the next refresh.
+
+### Kick and network
+- Campaigns and drop progress load in parallel, and followed channels and channel points load in parallel too. Picks share a 20-second lookup cache across retries and idle fallbacks, and a channel that returns 404 cools down for 30 minutes.
+- HTTP requests honor `Retry-After` on 429 and 503 (shared across concurrent calls and capped in the miner backoff), limit requests to 5 per second with jittered retries, bound replies to 8 MiB, and send drop claims once so a 5xx is never replayed into a false 400.
+- Viewer websockets reuse one session across reconnects, stop retrying on 401, bound unanswered upgrade hangs to 20 seconds, and cap incoming frames at 64 KiB.
+
+### Dashboard
+- The Main card now starts with one sentence that says whether the miner is earning (for example "Earning, next drop in 1 h 20 min" or "This drop will not finish in time"), and the card border and the header pill have the same colour. Stream title, channel points, watch path, Block channel and the thumbnail moved under "Channel details and actions", and the health line became a list of facts.
+- When the page loses its connection to the miner, the Main card says so with the time of the last message, and Main and Inventory turn grey until new data arrives. Before, the card kept saying "Earning" in green.
+- The Main card says how many campaigns need you: a reward that waits for an account link (up to 7 days after the campaign ended), a missing link that stops a campaign, or a claim that Kick refused. The link opens Inventory with those campaigns, and the "Needs link" filter is now "Needs you".
+- A failed action shows in a bar at the bottom of the window, so it is visible wherever you scrolled, and stays until you close it or the action succeeds. Block, Ignore and the campaign switch now confirm what they did there.
+- A channel you just picked shows "Switching to <channel>" until the miner moves. When a pick is not used, the panel gives the reason.
+- The header warns when campaigns were not checked for 15 minutes while mining.
+- A campaign with only ignored rewards left says so, also when its sponsor account is not linked.
+- Discord: "Remove mention" is a button, an empty mention is no longer saved, and the card says that nothing is sent until a webhook is saved.
+- History shows "12 of 34 drops" while a filter is set and has a Clear filters button. The "1 error" link on the Main card no longer changes the log filter you chose yourself.
+- Keyboard focus stays in place after "Link your account" updates, a History retry, sign-in actions and when the sign-in panel moves. Placeholder text is easier to read, and five outdated Help lines are corrected.
+- A setting changed while Kick is unavailable shows at once, in other open tabs too.
+- Inventory stays where you scrolled when the times update.
+- After a failed save, "What to mine" shows the saved choice again.
+- "Add a game" keeps the chosen game when the campaign list changes.
+- History fits a phone: up to 600 px wide each drop is two lines (reward and date, then game, campaign and minutes) instead of a table that scrolls sideways, and the date filter is folded behind "Filter by date". Rewards claimed outside the miner show "First seen" before the date and no longer carry a second "Claimed on Kick" label. An opened case shows "Case" as its game and "Reward shown on kick.com" when Kick names no reward. The CSV is unchanged.
+- The sign-in panel no longer asks you to press Retry while your sign-in is being checked.
+- Settings no longer shows "Request failed" after the server was briefly away.
+- The health line says that it covers the last hour of the log, and a reload without a new campaign list names the possible reasons.
+- The server skips building snapshots while no browser is connected, sends new log lines as small `logs` events instead of resending the full state, and compresses HTTP responses with gzip. Static assets carry a content hash and long-lived caching.
+- Hidden tabs pause redraws and timers until you return, only the active page updates, `/api/followed` refetches only when its inputs change, and the Now Watching progress bar updates in place so the reward picture stays put.
+- Settings, lists, Discord toggles and campaign edits queue in order and carry a revision number so quick clicks are not dropped and older snapshots do not undo a save. Timed pauses use the server clock.
+- Single-label LAN hostnames, `.local`, `.internal`, `.home.arpa`, `.localhost` and `ALLOWED_HOSTS` pass the Host guard on plain HTTP (HTTPS reverse proxies still need `PUBLIC_BASE_URL`).
+- Diagnostics includes all current mining settings, scrubs URL-encoded tokens and the live Discord URL, caps downloads at 2 MiB, and limits requests to one every 5 seconds.
+
+### Sign-in and fallback browser
+- Fallback browser watches start Xvfb only (no openbox or x11vnc), use a smaller viewport with bounded disk and media caches, recover if Xvfb exits, and clean up per-run temp directories and stale profile locks.
+- Session checks skip an extra launch right after a restart, sign-in or renewal. Sign-in and renewal keep only Kick cookies, never delete an expired token while seeding, validate new cookies in memory before writing `session.json`, and turn off Chromium's password and autofill storage through a managed policy.
+- Stopping or pausing cancels a running sign-in browser, and the desktop closes before headless cookie capture runs.
+- The noVNC bridge frees viewer slots on cancellation, bounds connect and write waits, closes when the dashboard password is turned off, and stops cleanly on `SIGTERM`.
+
+### Log
+- A claim that Kick refuses for a campaign that has already ended logs `Kick no longer pays out <reward> of the ended campaign <campaign> ...; not asking again` at INFO instead of a `Could not claim` warning. Kick lists ended campaigns for 30 days, so these lines came back as warnings after every restart.
+- The `Followed reply fields` and `Case condition fields` lines are gone.
+- `Case seen: <name> (<status>, <recurrence>[, featured][, event], until <period end>): <description>` logs every case Kick lists, once per status and period, including cases the miner skips and cases after a refused claim.
+
+### Deployment
+- Both compose files cap the container log at three files of 10 MB (Docker keeps it unbounded by default) and set `pids_limit: 512`. `.dockerignore` excludes `.env`, local caches and tooling folders.
+- The image drops five unused `uvicorn[standard]` packages (`uvloop`, `pyyaml`, `watchfiles`, `python-dotenv`, `httptools`), installs locked dependencies with `uv pip --compile-bytecode --require-hashes` before copying `src/`, runs under `tini`, and health-checks with BusyBox `wget` instead of starting Python every 30 seconds.
+- `SIGTERM` closes active noVNC viewers and shuts down within 5 seconds instead of hanging until `SIGKILL`.
+
 ## 2.8.2
 
 ### Dashboard

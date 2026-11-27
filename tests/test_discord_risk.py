@@ -593,3 +593,51 @@ def test_left_course_survives_a_pass_where_the_pick_said_blocked(tmp_path):
     miner._announce_finish()
     [(embed, _)] = queued(miner)
     assert embed["description"] == "c1 is at risk: it can no longer finish in time."
+
+
+def texts(miner):
+    return [e["description"] for e, _ in queued(miner)]
+
+
+def test_a_campaign_with_only_blocked_channels_is_left_out_of_the_schedule_advice(tmp_path):
+    c1, c2 = spec("c1", 300, 400), spec("c2", 200, 450)
+    miner = risk_miner(tmp_path, c1, c2)
+    miner._announce_finish()
+    [control] = texts(miner)
+    assert control.startswith("c2 ") and "c1" in control  # c1 would hold c2 back
+    miner = risk_miner(tmp_path, c1, c2)
+    miner.settings.blocked_channels = ["c1"]
+    assert [c.id for c in miner.queue()] == ["c2"]
+    miner._announce_finish()
+    assert texts(miner) == []
+
+
+def test_a_campaign_with_only_blocked_channels_gets_no_wont_finish(tmp_path):
+    slow = spec("slow", 300, 200)
+    miner = risk_miner(tmp_path, slow, wont_finish=True)
+    miner._announce_finish()
+    assert any(t.startswith("slow ") for t in texts(miner))  # the control
+    miner = risk_miner(tmp_path, slow, wont_finish=True)
+    miner.settings.blocked_channels = ["slow"]
+    miner._announce_finish()
+    assert texts(miner) == []
+
+
+def test_a_refused_campaign_with_only_blocked_channels_gets_no_message(tmp_path):
+    miner = risk_miner(tmp_path, spec("c1", 60, 600))
+    miner.refused = {"c1"}
+    miner.settings.blocked_channels = ["c1"]
+    miner._announce_finish()
+    assert texts(miner) == []  # ignoring a reward would not help: nothing can be watched
+
+
+@pytest.mark.parametrize(("blocked", "sent"), [([], 1), (["c1"], 0)])
+def test_left_course_skips_a_blocked_campaign_that_ranked_drops_silently(tmp_path, blocked, sent):
+    campaign = spec("c1", 60, 600, category=None)  # no category: not in ranking.skipped
+    miner = risk_miner(tmp_path, campaign, wont_finish=False)
+    miner.settings.blocked_channels = blocked
+    miner._announce_finish()
+    at(miner, 560)
+    miner._announce_finish()
+    assert miner.ranking().skipped == {}
+    assert len(texts(miner)) == sent

@@ -5,6 +5,7 @@ import sys
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from datetime import UTC, datetime
+from urllib.parse import quote
 
 from src.web import auth as auth_module
 
@@ -20,8 +21,16 @@ SETTINGS_KEYS = (
     "blocked_channels",
     "ignored_rewards",
     "channel_overrides",
+    "mining_order",
+    "mine_unlinked",
+    "open_cases",
+    "session_check",
+    "idle_watch",
+    "idle_channels",
 )
+PLATFORM = platform.platform()
 LOG_LINES = 200
+MAX_BYTES = 2 * 1024 * 1024
 MASK = "[redacted]"
 
 # Cookie header or assignment, masked from the header to the end of the line its value starts
@@ -61,7 +70,8 @@ def _hides(run: str, keep_ids: bool) -> bool:
 
 
 def _long_run_spans(line: str, keep_ids: bool, run: re.Pattern) -> list[tuple[int, int]]:
-    frames = [m.span(1) for m in FRAME_PATH.finditer(line)]  # sorted and disjoint
+    # Sorted and disjoint. Most lines hold no traceback frame.
+    frames = [m.span(1) for m in FRAME_PATH.finditer(line)] if 'File "' in line else []
     starts = [start for start, _ in frames]
 
     def in_frame(start: int, end: int) -> bool:
@@ -77,6 +87,8 @@ def _long_run_spans(line: str, keep_ids: bool, run: re.Pattern) -> list[tuple[in
 
 def _mask_spans(line: str, spans: list[tuple[int, int]]) -> str:
     """Replace each span with MASK; overlapping or touching spans become one."""
+    if not spans:
+        return line
     out, done = [], 0
     for start, end in sorted(spans):
         if start > done or not out:
@@ -95,7 +107,10 @@ def _mask_cookies(text: str) -> str:
     That regex rescanned the rest of the line at every header that failed. A value found at or
     after the header's end qualifies it, so it is enough to know, per line, the latest position
     a value can still start from."""
-    newlines = [m.start() for m in re.finditer("\n", text)]
+    # Outside ASCII the rules also read a dotted capital or dotless i as "i"; lower() does not.
+    if text.isascii() and "cookie" not in text.lower():
+        return text
+    newlines = [m.start() for m in re.finditer("\n", text)] if "\n" in text else []
 
     def line_end(pos: int) -> int:
         i = bisect_left(newlines, pos)
@@ -116,24 +131,21 @@ def _mask_cookies(text: str) -> str:
     return "".join([*out, text[done:]])
 
 
-def _redact(line: str, patterns: list[re.Pattern]) -> str:
+def _redact(line: str) -> str:
     line = _mask_cookies(line)
     for pattern in SECRET_SHAPES:
         line = pattern.sub(MASK, line)
-    line = DISCORD.sub(rf"\g<keep>{MASK}", line)
-    for pattern in patterns:
-        line = pattern.sub(MASK, line)
-    return line
+    return DISCORD.sub(rf"\g<keep>{MASK}", line)
 
 
 def redact(line: str) -> str:
     """For the diagnostics download: every long run with a digit, Kick ids included."""
-    return _mask_long_runs(_redact(line, []), keep_ids=False)
+    return _mask_long_runs(_redact(line), keep_ids=False)
 
 
 def redact_log(line: str) -> str:
     """For the dashboard log: Kick ids stay readable, so a claim error can be followed."""
-    line = _redact(line, [])
+    line = _redact(line)
     # Both rule kinds match the same text and their spans are merged: masking with either one
     # first cuts the other's match short and leaves the rest of a secret readable.
     spans = [m.span() for pattern in LOG_REDACTIONS for m in pattern.finditer(line)]
@@ -146,7 +158,7 @@ def diagnostics(miner, logs) -> str:
     data = {
         "version": auth_module.VERSION,
         "python": sys.version.split()[0],
-        "platform": platform.platform(),
+        "platform": PLATFORM,
         "settings": {k: getattr(miner.settings, k) for k in SETTINGS_KEYS},
         "miner": {
             "state": miner.state,
@@ -166,9 +178,15 @@ def diagnostics(miner, logs) -> str:
         },
         "logs": [redact(line) for line in list(logs.lines)[-LOG_LINES:]],
     }
-    text = json.dumps(data, indent=2, default=str)
-    # Belt and braces: the live token never leaves, whatever form a log line wrapped it in.
-    return text.replace(token, MASK) if token else text
+    text = json.dumps(data, indent=2, default=str)  # ASCII, so characters are bytes
+    while len(text) > MAX_BYTES and data["logs"]:  # the newest lines say most
+        data["logs"] = data["logs"][len(data["logs"]) // 2 + 1 :]
+        text = json.dumps(data, indent=2, default=str)
+    # Belt and braces: the live secrets never leave, whatever form a log line wrapped them in.
+    for secret in (token, quote(token or "", safe=""), miner.settings.discord_url):
+        if secret:
+            text = text.replace(secret, MASK)
+    return text
 
 
 def filename(now: datetime | None = None) -> str:

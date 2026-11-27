@@ -7,6 +7,7 @@ services:
     init: true
     stop_grace_period: 30s
     shm_size: 256m
+    pids_limit: 512  # counts threads too: signing in to Kick takes about 250 (Chromium 159)
     ports:
       - "8080:8080"
     volumes:
@@ -19,3 +20,8 @@ services:
       # Needed when the dashboard is opened by hostname instead of IP.
       # - PUBLIC_BASE_URL=http://your-server:8080
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

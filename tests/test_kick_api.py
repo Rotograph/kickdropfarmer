@@ -63,6 +63,33 @@ async def test_claim_needs_link():
     assert result.status == 400
 
 
+async def test_a_claim_is_sent_once():
+    # A 5xx can hide a claim that went through; a repeat would answer 400 and read as refused.
+    http = FakeHTTP({"https://web.kick.com/api/v1/drops/claim": KickError(503)})
+    result = await KickAPI(http).claim(campaign(), campaign().rewards[0])
+    assert http.retries == [False]
+    assert (result.ok, result.status) == (False, 503)
+
+
+@pytest.mark.parametrize("body", ["", "<html>", "[]", pytest.param("[" * 70_000, id="deep")])
+async def test_a_claim_error_without_a_json_object_is_still_a_result(body):
+    http = FakeHTTP({"https://web.kick.com/api/v1/drops/claim": KickError(400, body)})
+    result = await KickAPI(http).claim(campaign(), campaign().rewards[0])
+    assert (result.ok, result.connect_url, result.status) == (False, "", 400)
+
+
+async def test_progress_raw_returns_the_reply_that_progress_applies():
+    url = "https://web.kick.com/api/v1/drops/progress"
+    reply = {"data": [{"id": "c1", "rewards": [{"id": "r1", "progress": 0.5}]}]}
+    http = FakeHTTP({url: reply})
+    target = campaign()
+    assert await KickAPI(http).progress_raw() is reply
+    assert target.rewards[0].progress == 1.0
+    await KickAPI(http).progress([target])
+    assert target.rewards[0].progress == 0.5
+    assert http.gets == [(url, True, None)] * 2
+
+
 async def test_viewer_token():
     http = FakeHTTP({"https://websockets.kick.com/viewer/v1/token": {"data": {"token": "abc"}}})
     assert await KickAPI(http).viewer_token() == "abc"
@@ -108,19 +135,6 @@ async def test_followed_reads_first_page_with_auth():
 
     assert await KickAPI(HTTP({})).followed() == {"a": None}
     assert seen == [("https://kick.com/api/v2/channels/followed", True)]
-
-
-async def test_followed_fields_logged_once(caplog):
-    class HTTP(FakeHTTP):
-        async def get_json(self, url, *, auth=False):
-            return {"channels": [{"channel_slug": "a", "is_live": True, "secret_value": 1}]}
-
-    api = KickAPI(HTTP({}))
-    with caplog.at_level("INFO", logger="src.kick.api"):
-        assert await api.followed() == {"a": True}
-        await api.followed()
-    lines = [r.getMessage() for r in caplog.records if "Followed reply fields" in r.getMessage()]
-    assert lines == ["Followed reply fields: channel_slug, is_live, secret_value"]
 
 
 CHALLENGES = "https://web.kick.com/api/v1/gamification/challenges"

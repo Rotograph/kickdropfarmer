@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from src.config import Settings, put_link_state, write_json
+from src.config import Settings, put_link_state, put_override, write_json
 
 
 def test_defaults_when_missing(tmp_path):
@@ -192,6 +192,17 @@ def test_write_json(tmp_path, monkeypatch):
     assert json.loads(path.read_text(encoding="utf-8")) == {"a": [2], "b": 1}
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_write_json_refuses_a_number_json_does_not_have(tmp_path, value):
+    # Python writes these as NaN and Infinity, which no other JSON reader accepts.
+    path = tmp_path / "out.json"
+    write_json(path, {"a": 1})
+    with pytest.raises(ValueError):
+        write_json(path, {"a": value})
+    assert json.loads(path.read_text(encoding="utf-8")) == {"a": 1}
+    assert [p.name for p in tmp_path.iterdir()] == ["out.json"]
+
+
 @pytest.mark.parametrize("value", ["false", 0, None, "SECRET"])
 def test_non_bool_mining_enabled_resets_to_stopped(value, caplog):
     with caplog.at_level(logging.WARNING, logger="src.config"):
@@ -299,6 +310,34 @@ def test_channel_overrides_validated(tmp_path):
     capped = {f"c{i}": "x" for i in range(300)}
     path.write_text(json.dumps({"channel_overrides": capped}))
     assert len(Settings.load(path).channel_overrides) == 200
+
+
+def test_put_override_evicts_the_oldest_past_200(caplog):
+    overrides = {f"c{i}": "a" for i in range(200)}
+    with caplog.at_level(logging.WARNING, logger="src.config"):
+        put_override(overrides, "c0", "b")  # an existing key is no new entry
+        assert len(overrides) == 200 and overrides["c0"] == "b" and not caplog.records
+        put_override(overrides, "new", "b")
+    assert len(overrides) == 200 and "c0" not in overrides and overrides["new"] == "b"
+    assert [r.getMessage() for r in caplog.records] == [
+        "channel_overrides is full, dropping the oldest entry"
+    ]
+
+
+def test_a_new_override_survives_a_restart_with_a_full_list(tmp_path):
+    path = tmp_path / "settings.json"
+    settings = Settings(channel_overrides={f"c{i:03}": "a" for i in range(200)})
+    put_override(settings.channel_overrides, "c999", "b")
+    settings.save(path)
+    loaded = Settings.load(path).channel_overrides
+    assert len(loaded) == 200 and loaded["c999"] == "b" and "c000" not in loaded
+
+
+def test_a_stored_list_over_the_cap_keeps_the_newest_overrides():
+    # The file is sorted by campaign id, and Kick's ids (ULIDs) sort by age.
+    stored = {f"c{i:03}": "a" for i in range(201)}
+    kept = Settings(channel_overrides=stored).channel_overrides
+    assert list(kept) == [f"c{i:03}" for i in range(1, 201)]
 
 
 @pytest.mark.parametrize(
@@ -439,6 +478,17 @@ def test_link_settings_validation(caplog):
     ]
     for value in (None, [], "linked"):
         assert Settings(link_state=value).link_state == {}
+
+
+@pytest.mark.parametrize(
+    ("value", "warns"),
+    [("linked", True), (["O1"], True), (5, True), (None, False), ([], False), ("", False)],
+)
+def test_a_link_state_that_is_no_object_is_dropped_with_a_warning(value, warns, caplog):
+    with caplog.at_level(logging.WARNING, logger="src.config"):
+        assert Settings(link_state=value).link_state == {}
+    expected = ["Ignoring invalid link_state entries in settings.json"] if warns else []
+    assert [r.getMessage() for r in caplog.records] == expected
 
 
 def test_link_state_evicts_the_oldest_past_200(caplog):

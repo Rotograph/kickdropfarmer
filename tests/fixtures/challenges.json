@@ -7,7 +7,7 @@
       "status": "claimable",
       "contributes_to_streak": true,
       "condition": {"threshold": 30, "progress": 30},
-      "active_period": {"ends_at": "2026-01-05T00:00:00Z"}
+      "active_period": {"ends_at": "2027-01-05T00:00:00Z"}
     },
     {
       "id": "ch-sunset",

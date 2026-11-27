@@ -1,6 +1,7 @@
 import json
 import logging
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import quote
 
 from src.kick.http import AuthError, KickError, KickHTTP
@@ -52,25 +53,29 @@ class ClaimResult:
 class KickAPI:
     def __init__(self, http: KickHTTP):
         self.http = http
-        self._followed_logged = False
         self._points_logged = False
 
     async def campaigns(self) -> list[Campaign]:
         return parse_campaigns(await self.http.get_json(f"{WEB}/drops/campaigns"))
 
+    async def progress_raw(self) -> Any:
+        """The reply for `apply_progress`, so it can be read in parallel with the campaigns."""
+        return await self.http.get_json(f"{WEB}/drops/progress", auth=True)
+
     async def progress(self, campaigns: list[Campaign]) -> None:
-        apply_progress(campaigns, await self.http.get_json(f"{WEB}/drops/progress", auth=True))
+        apply_progress(campaigns, await self.progress_raw())
 
     async def claim(self, campaign: Campaign, reward: Reward) -> ClaimResult:
+        """Sent once: a 5xx can hide a claim that went through, and a repeat then answers 400."""
         body = {"reward_id": reward.id, "campaign_id": campaign.id}
         try:
-            reply = await self.http.post_json(f"{WEB}/drops/claim", body, auth=True)
+            reply = await self.http.post_json(f"{WEB}/drops/claim", body, auth=True, retry=False)
         except AuthError:
             raise
         except KickError as error:
             try:
                 data = json.loads(error.body)
-            except ValueError:
+            except (ValueError, RecursionError):
                 data = {}
             data = data if isinstance(data, dict) else {}
             return ClaimResult(
@@ -114,16 +119,6 @@ class KickAPI:
     async def followed(self) -> dict[str, bool | None]:
         # Limit: the cursor parameter is unknown, so only the first page is read; upgrade once it is verified.
         payload = await self.http.get_json(FOLLOWED_URL, auth=True)
-        if not self._followed_logged:  # key names only, to learn whether Kick sends a live flag
-            channels = _dict(payload).get("channels")
-            keys = (
-                {k for c in channels if isinstance(c, dict) for k in c}
-                if isinstance(channels, list)
-                else set()
-            )
-            if keys:
-                self._followed_logged = True
-                log.info("Followed reply fields: %s", ", ".join(sorted(map(str, keys))))
         return parse_followed(payload)
 
     async def points(self, slug: str) -> int | None:

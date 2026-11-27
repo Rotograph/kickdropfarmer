@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 
@@ -46,6 +47,10 @@ FIELDS_ONLY = {"claimed"}
 MAX_DESCRIPTION, MAX_FIELDS, MAX_NAME, MAX_VALUE, MAX_EMBED = 4096, 25, 256, 1024, 6000
 MAX_CONTENT = 2000  # Discord's message limit
 QUEUE_SIZE = 100  # cap for every event but claimed; room for one refresh of claims plus the rest
+# Our caps for an outage of days: without them every claim and every key stays in memory.
+MAX_PENDING = 500  # messages waiting, retries included; only then a claim is refused too
+MAX_SENT = 2000  # (event, key) pairs remembered as sent
+MAX_DROPPED = 1000  # (event, key) pairs remembered as counted in `dropped`
 MAX_BATCH = 10  # embeds per POST (Discord's limit, docs.discord.com/developers/resources/message)
 MENTION_EVENTS = {"signed_out", "needs_link", "at_risk"}  # the events that need the owner
 MENTION = re.compile(r"&?[0-9]{17,20}")  # a user id, or & and a role id
@@ -56,6 +61,11 @@ MAX_RETRY_AFTER = 30  # seconds; a longer 429 wait drops the message instead of 
 RETRY_DELAY = 60  # seconds before a lost batch is posted again; our choice
 REJECTED = (401, 403, 404)  # the webhook is gone or the token is wrong: stop sending
 _MARKDOWN = re.compile(r"([\\*_~|`>#\[\]()<])")
+# A picture's URL comes from Kick's JSON and is shown under the owner's webhook: only a Kick host,
+# without port, credentials, query or fragment, in printable ASCII (one malformed URL costs the
+# whole embed).
+KICK_IMAGE = re.compile(r"https://(?:[a-z0-9-]+\.)*kick\.com/(?:(?![?#\\])[!-~])*", re.I | re.A)
+MAX_IMAGE_URL = 2048
 
 
 def valid_url(value) -> str | None:
@@ -68,6 +78,11 @@ def valid_mention(value) -> str | None:
     if copied := COPIED_MENTION.fullmatch(mention):
         mention = ("&" if copied[1] == "&" else "") + copied[2]
     return mention if MENTION.fullmatch(mention) else None
+
+
+def _kick_image_url(value) -> str:
+    url = _https_url(value)
+    return url if len(url) <= MAX_IMAGE_URL and KICK_IMAGE.fullmatch(url) else ""
 
 
 def build_embed(
@@ -101,9 +116,9 @@ def build_embed(
         embed["description"] = description
     if link := _https_url(url):
         embed["url"] = link
-    if link := _https_url(thumbnail):
+    if link := _kick_image_url(thumbnail):
         embed["thumbnail"] = {"url": link}
-    if link := _https_url(image):
+    if link := _kick_image_url(image):
         embed["image"] = {"url": link}
     return embed
 
@@ -153,17 +168,29 @@ def stamp(when: datetime) -> str:
     return f"<t:{unix}:f> (<t:{unix}:R>)"
 
 
+Keys = OrderedDict[tuple[str, str], None]  # (event, key) pairs, the longest unused first
+
+
+def _remember(keys: Keys, key: tuple[str, str], limit: int) -> None:
+    """Make `key` the newest entry; past `limit` the longest unused one is forgotten."""
+    keys[key] = None
+    keys.move_to_end(key)
+    if len(keys) > limit:
+        keys.popitem(last=False)
+
+
 class DiscordNotifier:
     def __init__(self, settings, session=None, *, sleep=asyncio.sleep):
         self.settings, self.session, self.sleep = settings, session, sleep
-        # unbounded, notify() enforces QUEUE_SIZE for everything but claims
+        # unbounded, notify() enforces QUEUE_SIZE, and MAX_PENDING for claims
         self.queue: asyncio.Queue[Message] = asyncio.Queue()
-        self._retry: list[Message] = []  # sent before the queue: lost messages, the one left over
+        # sent before the queue: lost messages, the one left over (at most one batch and that one)
+        self._retry: deque[Message] = deque()
         self.on_change: Callable[[], None] = lambda: None
         self.failing = 0  # HTTP status that made Discord refuse the webhook, 0 when fine
         self.dropped = 0
-        self._dropped_keys: set[tuple[str, str]] = set()  # counted once while pending retry
-        self._sent: set[tuple[str, str]] = set()
+        self._dropped_keys: Keys = OrderedDict()  # counted once while pending retry
+        self._sent: Keys = OrderedDict()
 
     def status(self) -> dict:
         url = self.settings.discord_url
@@ -194,18 +221,22 @@ class DiscordNotifier:
         Returns whether it was queued."""
         if not self.settings.discord_url or self.failing:
             return False  # not counted as dropped: the card already says why nothing is sent
-        if not self.settings.discord_events.get(event) or (event, key) in self._sent:
+        if not self.settings.discord_events.get(event):
             return False
-        if event != "claimed" and self.queue.qsize() >= QUEUE_SIZE:
-            # Not remembered, so a later notify can queue it. That only works for events the
-            # miner repeats each refresh (needs_link, wont_finish, signed_out); new_campaign
-            # fires once, so a dropped one is lost. A claim is never refused.
-            if (event, key) not in self._dropped_keys:
-                self._dropped_keys.add((event, key))
+        if (event, key) in self._sent:
+            self._sent.move_to_end((event, key))  # repeated each refresh: never the one forgotten
+            return False
+        if self._full(event):
+            # Not remembered as sent, so a later notify can queue it. That only works for events
+            # the miner repeats each refresh (needs_link, wont_finish, signed_out); new_campaign
+            # and claimed fire once, so a dropped one is lost.
+            counted = (event, key) in self._dropped_keys
+            _remember(self._dropped_keys, (event, key), MAX_DROPPED)
+            if not counted:
                 self.dropped += 1
                 self.on_change()
             return False
-        self._sent.add((event, key))
+        _remember(self._sent, (event, key), MAX_SENT)
         body = payload(
             event,
             text,
@@ -216,11 +247,17 @@ class DiscordNotifier:
             image=image,
         )
         self.queue.put_nowait((body, plain or text, event, 0))
-        self._dropped_keys.discard((event, key))
+        self._dropped_keys.pop((event, key), None)
         return True
 
+    def _full(self, event: str) -> bool:
+        waiting = self.queue.qsize()
+        if event == "claimed":
+            return waiting + len(self._retry) >= MAX_PENDING
+        return waiting >= QUEUE_SIZE
+
     def clear(self, event: str, key: str = "") -> None:
-        self._sent.discard((event, key))
+        self._sent.pop((event, key), None)
 
     async def _post(self, body: dict) -> tuple[int, float]:
         """Return the HTTP status (0 when unreachable) and the retry_after of a 429."""
@@ -294,7 +331,7 @@ class DiscordNotifier:
 
     def _pop(self) -> Message | None:
         if self._retry:
-            return self._retry.pop(0)
+            return self._retry.popleft()
         return None if self.queue.empty() else self.queue.get_nowait()
 
     async def _next_batch(self) -> list[Message]:
@@ -305,7 +342,7 @@ class DiscordNotifier:
         while len(batch) < MAX_BATCH and (item := self._pop()) is not None:
             used = sum(embed_size(e) for e in item[0].get("embeds", []))
             if size + used >= MAX_EMBED:
-                self._retry.insert(0, item)  # not a retry: it just did not fit
+                self._retry.appendleft(item)  # not a retry: it just did not fit
                 break
             batch.append(item)
             size += used
@@ -330,7 +367,7 @@ class DiscordNotifier:
                 self.dropped += len(lost) - len(keep)
                 self.on_change()
             if keep:
-                self._retry = keep + self._retry
+                self._retry.extendleft(reversed(keep))  # in front, in their own order
                 await self.sleep(RETRY_DELAY)
 
     async def test(self) -> dict:

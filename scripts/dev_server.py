@@ -1,6 +1,6 @@
 """Serve the dashboard with fake data for UI work and screenshots. Not used in production.
 
-    uv run python scripts/dev_server.py [--password PW]
+    uv run python scripts/dev_server.py [--password PW] [--port PORT]
 
 Open /?login=sign_in for the Kick sign-in panel and /?login=idle to go back.
 """
@@ -10,6 +10,8 @@ import asyncio
 import copy
 import json
 import logging
+import signal
+import sys
 import tempfile
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -32,9 +34,9 @@ from src.web.state import LogBuffer
 FIXTURES = Path(__file__).resolve().parents[1] / "tests" / "fixtures"
 
 
-def fake_history():
+def fake_history(port):
     """About 15 claims over several games, both sources, some without an image."""
-    local = "http://127.0.0.1:8081/static/favicon.svg"
+    local = f"http://127.0.0.1:{port}/static/favicon.svg"
     cdn = "https://files.kick.com/drops/reward-image/demo.png"
     rows = [
         ("Rust", "Rust Weekly Drops", "Hoodie skin", 60, local, "miner"),
@@ -81,8 +83,11 @@ class FakeResponse:
 class FakeDiscordSession:
     """Logs what would be posted; a URL ending in 404 answers 404 so the failing state shows."""
 
-    async def post(self, url, json=None, timeout=None):
-        log.info("Discord (fake) would post: %s", json["content"])
+    async def post(self, url, json=None, timeout=None, **_):
+        # "content" is a mention or the plain-text retry; a claim embed has no description.
+        texts = [json["content"]] if "content" in json else []
+        texts += [e.get("description") or e["title"] for e in json.get("embeds", [])]
+        log.info("Discord (fake) would post: %s", " | ".join(texts))
         return FakeResponse(404 if url.endswith("404") else 204)
 
     async def close(self):
@@ -94,18 +99,21 @@ class FakeMiner:
     set_open_cases = Miner.set_open_cases
     set_session_check = Miner.set_session_check
     _change = Miner._change  # the three setters above save through it
+    _save_settings = Miner._save_settings
 
-    def __init__(self):  # noqa: PLR0915
+    def __init__(self, directory, port):  # noqa: PLR0915
         self.settings = Settings()
-        self.settings_path = Path(tempfile.mkdtemp(prefix="kdm-dev-")) / "settings.json"
+        self.settings_path = directory / "settings.json"
         self.discord = DiscordNotifier(self.settings, FakeDiscordSession())
         self.discord.on_change = lambda: self.on_change()  # noqa: PLW0108 late binding: create_app replaces on_change
-        self.sessions = SessionStore(Path(tempfile.mkdtemp(prefix="kdm-dev-")) / "session.json")
+        self.sessions = SessionStore(directory / "session.json")
         self.session_checked_at, self.session_check = None, ""
         self.state, self.reason, self.path = "watching", "", "websocket"
         self.last_refresh = datetime.now(UTC) - timedelta(minutes=2)
         self.on_change = lambda: None
+        self.settings_rev, self.followed_rev = 0, 0
         self.skipped = {}
+        self.refused: set[str] = set()
         self.followed = {"streamer"}
         self.followed_live: dict[str, bool | None] = {}
         self.followed_loaded = True
@@ -113,7 +121,7 @@ class FakeMiner:
             "streamer": {"balance": 1240, "start": 1190, "since": 0, "state": "earning"},
             "followed_pro": {"balance": 560, "start": 560, "since": 0, "state": "flat"},
         }
-        self.claims = fake_history()
+        self.claims = fake_history(port)
         campaigns = parse_campaigns(json.loads((FIXTURES / "campaigns.json").read_text()))
         apply_progress(campaigns, json.loads((FIXTURES / "progress.json").read_text()))
         self.campaigns = campaigns
@@ -123,7 +131,7 @@ class FakeMiner:
         # parse_campaigns does not read these two, so give the UI something to show.
         active[0].connect_url = "https://example.com/connect"
         active[0].category_image = "/static/favicon.svg"  # relative URL: the UI must not render it
-        active[1].category_image = "http://127.0.0.1:8081/static/favicon.svg"
+        active[1].category_image = f"http://127.0.0.1:{port}/static/favicon.svg"
         reward = active[0].rewards[0]
         reward.progress = 0.4
         # Sponsors for the Inventory panel: the first campaign has a claim waiting.
@@ -138,13 +146,13 @@ class FakeMiner:
         reward.required_units = 1000
         active[0].rewards[1].claimed = True
         active[1].rewards[0].progress = 0.25
-        # A third campaign that the miner skips, to show the skip reason and the Needs link filter.
+        # A third campaign that the miner skips, to show the skip reason and the Needs you filter.
         skipped = copy.deepcopy(active[1])
         skipped.id, skipped.name = "dev-skipped", "Skipped demo campaign"
         skipped.connect_url = ""
         skipped.rewards[0].claimed = True
         campaigns.append(skipped)
-        self.skipped[skipped.id] = "No live channel is online"
+        self.skipped[skipped.id] = "no live channel"
         for campaign in active:
             campaign.starts_at = datetime.now(UTC) - timedelta(days=5)
         # A campaign that has not started yet, for the Upcoming filter.
@@ -167,6 +175,21 @@ class FakeMiner:
             )
             extra.organization, extra.organization_id = "Demo Studio", "dev-org-demo"
             campaigns.append(extra)
+        # An open campaign whose claim Kick refused, and an ended one that waits for a link.
+        refused = copy.deepcopy(active[1])
+        refused.id, refused.name = "dev-refused", "Refused demo campaign"
+        refused.connect_url, refused.organization_id = "", "dev-org-refused"
+        refused.ends_at = datetime.now(UTC) + timedelta(days=5)
+        refused.rewards[0].progress, refused.rewards[0].claimed = 1.0, False
+        campaigns.append(refused)
+        self.refused.add(refused.id)
+        waiting = copy.deepcopy(active[1])
+        waiting.id, waiting.name, waiting.status = "dev-waiting", "Waiting demo campaign", "expired"
+        waiting.connect_url, waiting.organization_id = "https://example.com/sponsor", "dev-org-wait"
+        waiting.starts_at = datetime.now(UTC) - timedelta(days=12)
+        waiting.ends_at = datetime.now(UTC) - timedelta(days=2)
+        waiting.rewards[0].progress, waiting.rewards[0].claimed = 1.0, False
+        campaigns.append(waiting)
         # A fourth open campaign so the queue has four rows.
         fourth = copy.deepcopy(active[1])
         fourth.id, fourth.name = "dev-fourth", "Fourth demo campaign"
@@ -214,6 +237,8 @@ class FakeMiner:
             {n.lower() for n in s.ignored_rewards},
             order=s.mining_order,
             current=self.target.campaign.id,
+            blocked=set(s.blocked_channels),
+            refused=frozenset(self.refused),
         )
         # The fake data never runs short of time: mark the second row urgent and the third at risk.
         ids = [c.id for c in ranking.order]
@@ -370,10 +395,9 @@ def with_login_switch(app, miner, login):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--password", help="turn dashboard protection on with this password")
+    parser.add_argument("--port", type=int, default=8081, help="default: %(default)s")
     args = parser.parse_args()
-    auth = WebAuth(Path(tempfile.mkdtemp(prefix="kdm-dev-")) / "web_auth.json")
-    if args.password:
-        auth.save(WebAuth.hash_password(args.password), {})
+    logging.basicConfig(level=logging.INFO)  # shows what FakeDiscordSession logs
     logs = LogBuffer()
     logs.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     for level, line in (
@@ -385,9 +409,16 @@ def main():
         (logging.INFO, "Authorization: Bearer devSecretBearer1234 sent"),
     ):
         logs.emit(logging.LogRecord("dev", level, "", 0, line, None, None))
-    miner, login = FakeMiner(), FakeLogin()
-    app = with_login_switch(create_app(miner, login, auth, logs), miner, login)
-    uvicorn.run(app, host="127.0.0.1", port=8081)
+    # After its shutdown uvicorn repeats a SIGTERM, which would skip the cleanup of the directory.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit())
+    with tempfile.TemporaryDirectory(prefix="kdm-dev-") as name:
+        directory = Path(name)
+        auth = WebAuth(directory / "web_auth.json")
+        if args.password:
+            auth.save(WebAuth.hash_password(args.password), {})
+        miner, login = FakeMiner(directory, args.port), FakeLogin()
+        app = with_login_switch(create_app(miner, login, auth, logs), miner, login)
+        uvicorn.run(app, host="127.0.0.1", port=args.port)
 
 
 if __name__ == "__main__":

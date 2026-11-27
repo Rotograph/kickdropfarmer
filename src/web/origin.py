@@ -12,8 +12,25 @@ from starlette.requests import HTTPConnection
 
 
 class DashboardOrigin:
-    def __init__(self, public_base_url: str = ""):
+    # Names of the local network: a public website cannot make a browser resolve one of these to
+    # an address it picks, which DNS rebinding needs. The same goes for a name without a dot.
+    LOCAL_SUFFIXES = (".localhost", ".local", ".home.arpa", ".internal")
+
+    def __init__(self, public_base_url: str = "", allowed_hosts: str = ""):
         self.public_origin = self._parse(public_base_url) if public_base_url else None
+        public = urlsplit(self.public_origin or "")
+        self._public_scheme = public.scheme
+        self._public_host_port = self._host_port(public.netloc, public.scheme)
+        self.allowed_hosts = self._parse_hosts(allowed_hosts)
+
+    @staticmethod
+    def _parse_hosts(value: str) -> frozenset[str]:
+        hosts = {item.strip().lower().removesuffix(".") for item in value.split(",")} - {""}
+        if not all(re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*", host) for host in hosts):
+            raise ValueError(
+                "ALLOWED_HOSTS must be comma-separated host names without schemes or ports"
+            )
+        return frozenset(hosts)
 
     @staticmethod
     def _parse(value: str) -> str:
@@ -54,13 +71,10 @@ class DashboardOrigin:
 
     def _is_public(self, connection: HTTPConnection) -> bool:
         """The Host is the configured public host and port."""
-        if self.public_origin is None:
-            return False
-        scheme = urlsplit(self.public_origin).scheme
-        public = self._host_port(urlsplit(self.public_origin).netloc, scheme)
+        host = connection.headers.get("host", "")
         return (
-            public is not None
-            and self._host_port(connection.headers.get("host", ""), scheme) == public
+            self._public_host_port is not None
+            and self._host_port(host, self._public_scheme) == self._public_host_port
         )
 
     def _by_public_origin(self, connection: HTTPConnection) -> bool:
@@ -86,14 +100,18 @@ class DashboardOrigin:
         return name, int(match[2] or (443 if scheme == "https" else 80))
 
     def host_allowed(self, connection: HTTPConnection) -> bool:
-        # Under DNS rebinding the Host header is attacker-chosen; only IP literals,
-        # localhost and the configured public host cannot be rebound to a foreign name.
-        host = connection.headers.get("host", "")
-        return self._is_public(connection) or bool(
-            re.fullmatch(
-                r"(?:localhost|[0-9.]+|\[[0-9a-fA-F:.]+\])(?::[0-9]+)?", host, re.IGNORECASE
-            )
-        )
+        # Under DNS rebinding the Host header is attacker-chosen; only IP literals, names of the
+        # local network and the configured hosts cannot be rebound to a foreign address.
+        host = connection.headers.get("host", "").lower()
+        if self._is_public(connection) or re.fullmatch(
+            r"(?:[0-9.]+|\[[0-9a-f:.]+\])(?::[0-9]+)?", host
+        ):
+            return True
+        match = re.fullmatch(r"([a-z0-9_-]+(?:\.[a-z0-9_-]+)*)\.?(?::[0-9]+)?", host)
+        if match is None:
+            return False
+        name = match[1]
+        return "." not in name or name.endswith(self.LOCAL_SUFFIXES) or name in self.allowed_hosts
 
     def secure_cookie(self, connection: HTTPConnection) -> bool:
         if self.public_origin is not None and self._by_public_origin(connection):

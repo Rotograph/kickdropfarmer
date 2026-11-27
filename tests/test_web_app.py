@@ -2,13 +2,18 @@ import asyncio
 import json
 import logging
 import re
+import shutil
 import socket
 import threading
 import time
+import tomllib
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -16,7 +21,8 @@ from starlette.websockets import WebSocketDisconnect
 from src.kick.http import AuthError, KickError
 from src.kick.models import Campaign, ChannelInfo, LiveChannel, Reward
 from src.selection import AtRisk, Ranking, Target
-from src.web.app import MAX_VIEWERS, create_app
+from src.web import auth as auth_module
+from src.web.app import MAX_INPUT_BYTES, MAX_VIEWERS, create_app
 from src.web.auth import WebAuth
 from src.web.state import LogBuffer, snapshot
 
@@ -36,6 +42,41 @@ def test_healthz_open(client):
 
 def test_index_replaces_version(client):
     assert "__APP_VERSION__" not in client.get("/").text
+
+
+def test_index_without_web_files_is_503(client, web_dir):
+    (web_dir / "index.html").unlink()
+    response = client.get("/")
+    assert response.status_code == 503 and "not found" in response.text
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+def test_api_docs_are_not_served(client, path):
+    assert client.get(path).status_code == 404  # the CSP blocks their scripts anyway
+
+
+def test_large_answers_are_compressed(client, fake_miner):
+    fake_miner.claims = [{"at": "t", "campaign": "A", "reward": f"R{i}"} for i in range(100)]
+    response = client.get("/api/history")
+    assert response.headers["content-encoding"] == "gzip"
+    assert response.json() == {"claims": fake_miner.claims}
+    assert "content-encoding" not in client.get("/healthz").headers
+
+
+def test_pages_are_read_again_only_after_a_change(client, web_auth, web_dir, monkeypatch):
+    reads, read_text = [], Path.read_text
+
+    def counted(self, *args, **kwargs):
+        reads.append(self.name)
+        return read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counted)
+    assert client.get("/").text == client.get("/").text
+    web_auth.save(WebAuth.hash_password("test password only"), {})  # /login is served now
+    assert client.get("/login").text == client.get("/login").text
+    assert reads == ["index.html", "login.html"]
+    (web_dir / "login.html").write_text("new login page")
+    assert client.get("/login").text == "new login page"
 
 
 def test_state_shape(client):
@@ -246,21 +287,289 @@ def test_vnc_viewer_limit(vnc):
             leave(ws)
 
 
-async def test_change_pushes_state_debounced(
-    web_dir, fake_miner, fake_login, web_auth, monkeypatch
-):
-    create_app(fake_miner, fake_login, web_auth, LogBuffer())
-    emitted = []
+class Viewer:
+    """One /api/session/vnc connection at ASGI level, so a test can stall or cancel it."""
 
-    async def record(self, event, data=None, *args, **kwargs):
-        emitted.append(event)
+    def __init__(self, app):
+        self.inbox, self.sent, self.stalled = asyncio.Queue(), [], False
+        self.inbox.put_nowait({"type": "websocket.connect"})
+        headers = {"host": "localhost", "origin": "http://localhost", "cookie": "kdm_session=t"}
+        scope = {
+            "type": "websocket",
+            "scheme": "ws",
+            "path": "/api/session/vnc",
+            "query_string": b"",
+            "headers": [(k.encode(), v.encode()) for k, v in headers.items()],
+        }
+        self.task = asyncio.create_task(app(scope, self.inbox.get, self.send))
+
+    async def send(self, message):
+        if self.stalled:
+            await asyncio.Event().wait()  # like uvicorn with a browser that stopped reading
+        self.sent.append(message)
+
+    async def greeted(self):
+        async with asyncio.timeout(2):
+            while {"type": "websocket.send", "bytes": b"RFB 003.008\n"} not in self.sent:
+                assert not self.task.done(), self.sent
+                await asyncio.sleep(0.01)
+
+    async def ended(self):
+        done, _ = await asyncio.wait({self.task}, timeout=2)  # wait_for would hang with the task
+        assert done, "the viewer did not end"
+        return self.sent[-1]
+
+    async def cancel(self):
+        while not self.task.done():  # uvicorn cancels at shutdown, also during the cleanup
+            self.task.cancel()
+            await asyncio.sleep(0)
+
+
+CLOSED = {"type": "websocket.close", "code": 1008, "reason": ""}
+
+
+@pytest.fixture
+async def desktop(web_dir, fake_miner, fake_login, web_auth):
+    """A signed-in dashboard (cookie value "t") with a fake noVNC desktop that greets each viewer
+    and never reads."""
+    web_auth.save(
+        WebAuth.hash_password("test password only"), {WebAuth.digest("t"): time.time() + 60}
+    )
+    peers = []
+
+    async def greet(reader, writer):
+        peers.append(writer)
+        writer.write(b"RFB 003.008\n")
+
+    server = await asyncio.start_server(greet, "127.0.0.1", 0)
+    fake_login.state, fake_login.attempt = "sign_in", 1
+    fake_login.desktop = SimpleNamespace(port=server.sockets[0].getsockname()[1])
+    stopping = asyncio.Event()
+    app = create_app(fake_miner, fake_login, web_auth, LogBuffer(), stopping)
+    viewers = []
+
+    def viewer():
+        viewers.append(Viewer(app))
+        return viewers[-1]
+
+    yield SimpleNamespace(app=app, viewer=viewer, peers=peers, stopping=stopping)
+    for one in viewers:
+        await one.cancel()
+    for writer in peers:
+        writer.transport.abort()
+    server.close()
+
+
+async def test_vnc_slots_are_freed_when_the_cleanup_is_cancelled(desktop):
+    for _ in range(MAX_VIEWERS):
+        viewer = desktop.viewer()
+        await viewer.greeted()
+        await viewer.cancel()
+    late = desktop.viewer()
+    await late.greeted()
+    late.inbox.put_nowait({"type": "websocket.disconnect", "code": 1000})
+    await late.ended()
+
+
+async def test_vnc_ends_when_the_browser_stops_reading(desktop, monkeypatch):
+    monkeypatch.setattr("src.web.app.VNC_SEND", 0.05)
+    monkeypatch.setattr("src.web.app.VNC_CLOSE", 0.05)
+    viewer = desktop.viewer()
+    await viewer.greeted()
+    viewer.stalled = True
+    desktop.peers[0].write(b"more")
+    await viewer.ended()
+
+
+async def test_vnc_ends_when_the_desktop_stops_reading(desktop, monkeypatch):
+    monkeypatch.setattr("src.web.app.VNC_DRAIN", 0.05)
+    monkeypatch.setattr("src.web.app.VNC_CLOSE", 0.05)
+    viewer = desktop.viewer()
+    await viewer.greeted()
+    for _ in range(400):  # 25 MB, more than the socket buffers hold
+        viewer.inbox.put_nowait({"type": "websocket.receive", "bytes": bytes(MAX_INPUT_BYTES)})
+    assert await viewer.ended() == CLOSED
+
+
+async def test_vnc_gives_up_on_a_desktop_that_does_not_answer(desktop, monkeypatch):
+    async def never(*_):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("src.web.app.VNC_CONNECT", 0.05)
+    monkeypatch.setattr(asyncio, "open_connection", never)
+    for _ in range(MAX_VIEWERS + 1):  # each one gives its slot back
+        started = time.monotonic()
+        assert await desktop.viewer().ended() == CLOSED
+        assert time.monotonic() - started >= 0.05
+
+
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_vnc_closes_at_shutdown(desktop, monkeypatch, stalled):
+    monkeypatch.setattr("src.web.app.VNC_CLOSE", 0.05)
+    viewer = desktop.viewer()
+    await viewer.greeted()
+    viewer.stalled = stalled  # a browser that stopped reading held server.serve() for good
+    desktop.stopping.set()
+    last = await viewer.ended()
+    assert stalled or last == CLOSED
+
+
+async def test_vnc_socket_sends_small_writes_at_once(desktop, monkeypatch):
+    # asyncio sets TCP_NODELAY on its TCP sockets; this fails if the bridge's one ever lacks it.
+    connect, sockets = asyncio.open_connection, []
+
+    async def recorded(*args):
+        reader, writer = await connect(*args)
+        sockets.append(writer.get_extra_info("socket"))
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_connection", recorded)
+    viewer = desktop.viewer()
+    await viewer.greeted()
+    assert sockets[0].getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+    desktop.stopping.set()
+    await viewer.ended()
+
+
+def say(logs, *messages):
+    for message in messages:
+        logs.emit(logging.makeLogRecord({"msg": message}))
+
+
+@pytest.fixture
+def pushes(web_dir, fake_miner, fake_login, web_auth, monkeypatch):
+    """The app with every Socket.IO emit recorded as (event, data, to), after a short debounce."""
+    sent, logs = [], LogBuffer()
+
+    async def record(self, event, data=None, to=None):
+        sent.append((event, data, to))
+
+    async def settled():
+        """What was sent since the last call, once a pending push is through."""
+        await asyncio.sleep(0.06)
+        out, sent[:] = sent[:], []
+        return out
 
     monkeypatch.setattr("src.web.auth.AuthSocketServer.emit", record)
+    monkeypatch.setattr("src.web.app.PUSH_EVERY", 0.02)
+    app = create_app(fake_miner, fake_login, web_auth, logs)
+    sio = app.app.engineio_server
+
+    def connect(sid):
+        return sio.handlers["/"]["connect"](
+            sid, {"asgi.scope": {"type": "websocket", "headers": []}}
+        )
+
+    return SimpleNamespace(app=app, sio=sio, logs=logs, settled=settled, connect=connect)
+
+
+async def test_change_pushes_state_debounced(pushes, fake_miner, fake_login):
+    pushes.sio.tokens["a"] = ""
     for _ in range(3):
         fake_miner.on_change()
+    say(pushes.logs, "one")
     fake_login.on_change()
-    await asyncio.sleep(0.7)
-    assert emitted == ["state"]
+    ((event, data, to),) = await pushes.settled()
+    assert (event, to) == ("state", None) and data["logs"] == ["one"]
+    assert await pushes.settled() == []  # the state held the line, so no `logs` event follows
+
+
+async def test_change_without_a_browser_builds_no_state(pushes, fake_miner, monkeypatch):
+    monkeypatch.setattr("src.web.app.snapshot", None)  # a call would raise
+    fake_miner.on_change()
+    say(pushes.logs, "one")
+    assert len(asyncio.all_tasks()) == 1  # this test; no push was scheduled
+    assert await pushes.settled() == []
+
+
+async def test_push_is_dropped_when_the_last_browser_left(pushes, fake_miner):
+    pushes.sio.tokens["a"] = ""
+    fake_miner.on_change()
+    pushes.sio.forget("a")
+    assert await pushes.settled() == []
+
+
+async def test_log_lines_push_only_the_new_lines(pushes, monkeypatch):
+    monkeypatch.setattr("src.web.app.snapshot", None)
+    pushes.sio.tokens["a"] = ""
+    say(pushes.logs, "one", "two")
+    assert await pushes.settled() == [("logs", {"lines": ["one", "two"]}, None)]
+    say(pushes.logs, "three")
+    assert await pushes.settled() == [("logs", {"lines": ["three"]}, None)]
+
+
+async def test_cleared_log_pushes_the_whole_state(pushes):
+    # `logs` only adds lines, so an emptied log cannot travel in it.
+    pushes.sio.tokens["a"] = ""
+    say(pushes.logs, "one")
+    pushes.logs.clear()
+    ((event, data, _),) = await pushes.settled()
+    assert event == "state" and data["logs"] == []
+
+
+async def test_new_browser_gets_no_log_line_twice(pushes):
+    say(pushes.logs, "before")  # nobody is connected yet
+    await pushes.connect("a")
+    say(pushes.logs, "after")
+    (event, data, to), second = await pushes.settled()
+    assert (event, data["logs"], to) == ("state", ["before"], "a")
+    assert second == ("logs", {"lines": ["after"]}, None)
+    say(pushes.logs, "pending")
+    await pushes.connect("b")  # its state already holds the line the pending push would add
+    own, push = await pushes.settled()
+    assert own[2] == "b" and own[1]["logs"][-1] == "pending"
+    assert (push[0], push[2]) == ("state", None)
+
+
+async def test_fetched_state_is_not_followed_by_its_own_log_lines(pushes):
+    pushes.sio.tokens["a"] = ""
+    say(pushes.logs, "one")
+    routes = pushes.app.app.other_asgi_app.routes
+    fetch = next(r.endpoint for r in routes if getattr(r, "path", "") == "/api/state")
+    assert (await fetch())["logs"] == ["one"]
+    assert [event for event, _, _ in await pushes.settled()] == ["state"]
+
+
+async def test_log_line_from_a_thread_waits_for_the_next_push(pushes, capsys):
+    pushes.sio.tokens["a"] = ""
+    await asyncio.to_thread(say, pushes.logs, "thread")
+    assert await pushes.settled() == []
+    assert capsys.readouterr().err == ""  # logging prints what a handler raises there
+    say(pushes.logs, "loop")
+    assert await pushes.settled() == [("logs", {"lines": ["thread", "loop"]}, None)]
+
+
+def test_change_without_a_running_loop_is_ignored(pushes, fake_miner, capsys):
+    pushes.sio.tokens["a"] = ""
+    fake_miner.on_change()
+    say(pushes.logs, "one")
+    assert capsys.readouterr().err == "" and list(pushes.logs.lines) == ["one"]
+
+
+def test_log_line_reaches_an_open_dashboard(web_dir, fake_miner, fake_login, web_auth):
+    logs = LogBuffer()
+    fake_miner.start = lambda: say(logs, "hello")  # a route, so it runs in the app's loop
+    app = create_app(fake_miner, fake_login, web_auth, logs)
+    with (
+        TestClient(app, base_url="http://localhost", headers=H) as browser,
+        browser.websocket_connect(
+            "ws://localhost/socket.io/?EIO=4&transport=websocket", headers={"Upgrade": "websocket"}
+        ) as ws,
+    ):
+
+        def event():
+            while not (text := ws.receive_text()).startswith("42"):
+                pass
+            return json.loads(text[2:])
+
+        assert ws.receive_text().startswith("0")
+        ws.send_text("40")
+        assert event()[0] == "state"
+        assert browser.post("/api/miner/start").status_code == 200
+        assert event() == ["logs", {"lines": ["hello"]}]
+        assert browser.post("/api/logs/clear").status_code == 200
+        name, data = event()
+        assert name == "state" and data["logs"] == []
 
 
 SESSION_POSTS = ("finish", "retry")
@@ -426,6 +735,63 @@ def test_token_needs_password(client, fake_miner):
     assert fake_miner.calls == []
 
 
+@pytest.mark.parametrize("state, asked", [("needs_login", ["request_login"]), ("watching", [])])
+def test_the_first_password_starts_a_waiting_sign_in(client, fake_miner, fake_login, state, asked):
+    # LoginFlow holds its browser back while there is no password, and the miner asks only once.
+    fake_miner.state = state
+    password = "test password only"
+    body = {"action": "enable", "password": password, "confirm_password": "other"}
+    assert client.post("/api/auth/settings", json=body).status_code == 400
+    assert fake_login.calls == []
+    body["confirm_password"] = password
+    assert client.post("/api/auth/settings", json=body).status_code == 200
+    assert fake_login.calls == asked
+
+
+def test_token_pastes_need_a_pause(authed, fake_miner, monkeypatch):
+    def paste(token=TOKEN):
+        response = authed.post("/api/session/token", json={"token": token})
+        return response.status_code, response.json().get("detail")
+
+    assert paste("nonsense") == (400, "session_token_invalid")  # Kick never saw it: no pause
+    assert paste() == (200, None)
+    assert paste() == (429, "too_soon")
+    assert paste("nonsense") == (400, "session_token_invalid")
+    assert fake_miner.calls == [("accept_cookies", COOKIE)]
+    monkeypatch.setattr("src.web.app.TOKEN_EVERY", 0.0)
+    assert paste() == (200, None)
+
+
+async def test_one_token_is_checked_at_a_time(desktop, fake_miner, monkeypatch):
+    monkeypatch.setattr("src.web.app.TOKEN_EVERY", 0.0)
+    started, answer = asyncio.Event(), asyncio.Event()
+
+    async def slow(cookies):
+        started.set()
+        await answer.wait()
+
+    fake_miner.accept_cookies = slow
+    async with (
+        asyncio.timeout(5),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=desktop.app),
+            base_url="http://localhost",
+            headers=H,
+            cookies={WebAuth.COOKIE: "t"},
+        ) as browser,
+    ):
+
+        def paste():
+            return browser.post("/api/session/token", json={"token": TOKEN})
+
+        first = asyncio.create_task(paste())
+        await started.wait()
+        assert (await paste()).json() == {"detail": "too_soon"}
+        answer.set()
+        assert (await first).status_code == 200
+        assert (await paste()).status_code == 200
+
+
 def test_token_bad_body_does_not_echo(authed):
     response = authed.post("/api/session/token", json={"token": 5, "x": "AbC9xyz"})
     assert response.status_code == 422 and "AbC9xyz" not in response.text
@@ -434,15 +800,17 @@ def test_token_bad_body_does_not_echo(authed):
 def test_snapshot_skip_reason_cooldowns_stall_and_claims(fake_miner, fake_login):
     reward = Reward("r1", "Skin", "img", 60)
     a = Campaign("c1", "A", "active", None, None, 1, "G", "", [reward])
-    b = Campaign("c2", "B", "active", None, None, 1, "G", "", [])
+    b = Campaign("c2", "B", "active", None, None, 1, "G", "", [Reward("r2", "Skin2", "img", 60)])
     fake_miner.campaigns = [a, b]
     fake_miner.skipped = {"c1": "no live channel", "c2": "channel lookup failed"}
     fake_miner.target = Target(a, reward, ChannelInfo("s", 1, 2, True, [1]))
+    fake_miner.ranking = lambda: Ranking([a, b], frozenset(), {}, frozenset(), {})
     fake_miner.cooldowns = lambda: [("gone", 120)]
     fake_miner.stall_status = lambda: (200.4, 600)
     fake_miner.claims = [{"at": "t", "campaign": "A", "reward": f"R{i}"} for i in range(30)]
     data = snapshot(fake_miner, fake_login, LogBuffer())
     assert [c["skip_reason"] for c in data["campaigns"]] == ["", "channel lookup failed"]
+    assert [c["skip_code"] for c in data["campaigns"]] == ["", "lookup_failed"]
     assert data["cooldowns"] == [{"slug": "gone", "seconds_left": 120}]
     assert data["target"]["no_progress_seconds"] == 200 and data["target"]["stall_window"] == 600
     assert data["claims_count"] == 30 and "claims" not in data
@@ -599,6 +967,164 @@ def test_pause_refused_while_stopped(client, fake_miner):
     assert fake_miner.calls == []
 
 
+@pytest.mark.parametrize(
+    "body, minutes",
+    [
+        ({"duration": "10m"}, 10),
+        ({"duration": "1h"}, 60),
+        ({"minutes": 1}, 1),
+        ({"minutes": 240}, 240),
+        ({"minutes": 1440}, 1440),
+    ],
+)
+def test_pause_length_counts_on_the_server_clock(client, fake_miner, body, minutes):
+    before = datetime.now(UTC)
+    assert client.post("/api/miner/pause", json=body, headers=H).status_code == 200
+    [(name, until)] = fake_miner.calls
+    length = timedelta(minutes=minutes)
+    assert name == "pause" and before + length <= until <= datetime.now(UTC) + length
+
+
+@pytest.fixture
+def zone(monkeypatch):
+    def use(name):
+        monkeypatch.setenv("TZ", name)
+        time.tzset()
+
+    yield use
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize(
+    "name, now, midnight",
+    [
+        ("UTC", "2026-12-16T08:00:00+00:00", "2026-12-17T00:00:00+00:00"),
+        ("Europe/Berlin", "2026-12-16T23:30:00+00:00", "2026-12-18T00:00:00+01:00"),
+        ("Europe/Berlin", "2027-03-28T00:30:00+01:00", "2027-03-29T00:00:00+02:00"),  # 23 hours
+        ("America/New_York", "2026-12-17T03:00:00+00:00", "2026-12-17T00:00:00-05:00"),
+    ],
+)
+def test_pause_until_tomorrow_is_the_next_midnight_of_the_server(
+    client, fake_miner, monkeypatch, zone, name, now, midnight
+):
+    stamp = datetime.fromisoformat(now).timestamp()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(stamp, tz)
+
+    zone(name)
+    monkeypatch.setattr("src.web.app.datetime", Clock)
+    assert client.post("/api/miner/pause", json={"duration": "tomorrow"}, headers=H).is_success
+    assert fake_miner.calls[0][1].isoformat() == midnight
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"duration": "2h"},
+        {"duration": ""},
+        {"duration": None},
+        {"minutes": 0},
+        {"minutes": -5},
+        {"minutes": 1441},
+        {"minutes": "10"},
+        {"minutes": 1.5},
+        {"minutes": True},
+        {"minutes": 10, "duration": "1h"},
+        {"until": "2026-12-01T10:00:00+00:00", "minutes": 10},
+    ],
+)
+def test_pause_needs_exactly_one_valid_length(client, fake_miner, body):
+    response = client.post("/api/miner/pause", json=body, headers=H)
+    assert response.status_code == 422 and response.json() == {"detail": "invalid_request"}
+    assert fake_miner.calls == []
+
+
+SAVES = {
+    "/api/miner/start": None,
+    "/api/miner/stop": None,
+    "/api/miner/pause": {"minutes": 5},
+    "/api/settings/mining": {
+        "game_order": [],
+        "unlisted": "mine",
+        "order": "priority",
+        "mine_unlinked": False,
+    },
+    "/api/settings/cases": {"enabled": True},
+    "/api/settings/session-check": {"enabled": True},
+    "/api/settings/discord": {"events": {"claimed": False}},
+    "/api/settings/blocked": {"channels": ["x"]},
+    "/api/settings/idle-watch": {"enabled": True},
+    "/api/settings/idle": {"channels": ["x"]},
+    "/api/settings/ignored": {"rewards": ["x"]},
+    "/api/campaigns/c1": {"enabled": True, "preferred": True, "channel": "x"},
+}
+
+
+@pytest.mark.parametrize("path", SAVES)
+def test_settings_answers_carry_the_revision(client, fake_miner, path):
+    assert client.post(path, json=SAVES[path], headers=H).json()["success"] is True
+    fake_miner.settings_rev = 7
+    response = client.post(path, json=SAVES[path], headers=H)
+    assert response.status_code == 200 and response.json() == {"success": True, "rev": 7}
+
+
+@pytest.mark.parametrize("path", SAVES)
+def test_a_failed_settings_save_is_a_plain_500(client, fake_miner, monkeypatch, caplog, path):
+    def full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device", "/app/data/settings.json")
+
+    for name in dir(fake_miner):
+        if name.startswith("set_") or name in ("start", "stop", "pause"):
+            monkeypatch.setattr(fake_miner, name, full)
+    response = client.post(path, json=SAVES[path], headers=H)
+    assert response.status_code == 500 and response.json() == {"detail": "settings_save_failed"}
+    assert "Could not save settings: OSError" in caplog.text
+    assert "/app/data" not in caplog.text + response.text
+
+
+def test_a_campaign_change_is_one_save_when_the_miner_can(client, fake_miner):
+    calls = []
+
+    def update_campaign(campaign_id, *, enabled=None, preferred=None, channel=None):
+        if campaign_id == "zzz":
+            raise KeyError(campaign_id)
+        calls.append((campaign_id, enabled, preferred, channel))
+
+    fake_miner.update_campaign = update_campaign
+
+    def send(body, campaign_id="c1"):
+        return client.post(f"/api/campaigns/{campaign_id}", json=body, headers=H).status_code
+
+    assert send({"enabled": False, "preferred": True, "channel": "https://kick.com/Some"}) == 200
+    assert send({"channel": ""}) == 200  # clears the pick
+    assert send({"preferred": False}) == 200  # None leaves the rest alone
+    assert calls == [("c1", False, True, "some"), ("c1", None, None, ""), ("c1", None, False, None)]
+    assert send({"channel": "no/such/channel"}) == 422 and send({"enabled": True}, "zzz") == 404
+    assert len(calls) == 3 and fake_miner.calls == []
+
+
+def test_snapshot_revisions_and_one_clock(fake_miner, fake_login):
+    data = snapshot(fake_miner, fake_login, LogBuffer())
+    assert data["miner"]["settings_rev"] == 0 and data["followed"]["rev"] == 0
+    fake_miner.settings_rev, fake_miner.followed_rev = 3, 4
+    asked, ranking = [], fake_miner.ranking
+
+    def at(now):
+        asked.append(now)
+        return ranking()
+
+    fake_miner.ranking = at
+    now = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
+    data = snapshot(fake_miner, fake_login, LogBuffer(), now)
+    assert data["miner"]["settings_rev"] == 3 and data["followed"]["rev"] == 4
+    assert asked == [now]
+
+
 def test_blocked_settings_saved(client, fake_miner):
     body = {"channels": ["good", "other_1"]}
     assert client.post("/api/settings/blocked", json=body, headers=H).status_code == 200
@@ -721,7 +1247,7 @@ def test_snapshot_followed_and_override(fake_miner, fake_login):
     fake_miner.settings.channel_overrides = {"c1": "zzz", "c2": "any"}
     fake_miner.followed, fake_miner.followed_loaded = {"a", "b"}, True
     data = snapshot(fake_miner, fake_login, LogBuffer())
-    assert data["followed"] == {"loaded": True, "count": 2}
+    assert data["followed"] == {"loaded": True, "count": 2, "rev": 0}
     assert [(c["channel_override"], c["override_usable"]) for c in data["campaigns"]] == [
         ("zzz", False),
         ("any", True),
@@ -823,7 +1349,7 @@ def test_snapshot_channels_queue_and_last_claim(fake_miner, fake_login):
     }
     assert data["last_claim"] == {"reward": "Skin", "campaign": "Camp", "at": "t"}
     assert data["campaigns"][0]["can_finish"] is True
-    assert data["campaigns"][0]["will_finish"] is None  # no end date: finish_info does not apply
+    assert data["campaigns"][0]["finish"] is None  # no end date: finish_info does not apply
 
 
 def test_snapshot_mode_is_unused_when_the_override_is_off_the_list(fake_miner, fake_login):
@@ -904,7 +1430,7 @@ def test_snapshot_finish_leaves_ignored_rewards_out(fake_miner, fake_login):
     fake_miner.settings.ignored_rewards = ["Big"]
     card = snapshot(fake_miner, fake_login, LogBuffer(), now)["campaigns"][0]
     assert card["finish"] == {"needed_minutes": 60, "will_finish": True}
-    assert card["will_finish"] is True and card["can_finish"] is True
+    assert card["can_finish"] is True
 
 
 def test_snapshot_hero_thumbnail_falls_back_to_the_list(fake_miner, fake_login):
@@ -935,6 +1461,66 @@ def test_new_snapshot_keys_carry_no_secret(client, fake_miner):
 
 def test_static_files_are_revalidated(client):
     assert client.get("/static/app.js").headers["cache-control"] == "no-cache"
+
+
+def test_static_files_with_the_current_version_stay_in_the_browser(client, web_dir):
+    def cached(query, **headers):
+        response = client.get("/static/app.js" + query, headers=headers)
+        return response.status_code, response.headers["cache-control"]
+
+    page = client.get("/").text
+    version = re.fullmatch(r"<p>([0-9a-f]{12})</p>", page)[1]
+    immutable = "public, max-age=31536000, immutable"
+    assert cached(f"?v={version}") == (200, immutable)
+    etag = client.get("/static/app.js").headers["etag"]
+    assert cached(f"?v={version}", **{"If-None-Match": etag}) == (304, immutable)
+    for other in ("?v=", "?v=2.8.2", f"?v={version}0", f"?x={version}"):
+        assert cached(other) == (200, "no-cache")
+    (web_dir / "static" / "app.js").write_text("changed")  # an edit next to a running dev server
+    assert cached(f"?v={version}") == (200, "no-cache") and client.get("/").text != page
+
+
+def test_asset_version_covers_all_files_and_their_borders(web_dir):
+    static, seen = web_dir / "static", {auth_module.asset_version()}
+    (static / "vendor").mkdir()
+    for app, vendor in (("ab", "c"), ("a", "bc"), ("a", "bd")):
+        (static / "app.js").write_text(app)
+        (static / "vendor" / "lib.js").write_text(vendor)
+        seen.add(auth_module.asset_version())
+    assert len(seen) == 4
+    shutil.rmtree(static)
+    assert auth_module.asset_version() == auth_module.VERSION
+
+
+def test_novnc_files_are_kept_for_a_day(
+    web_dir, tmp_path, fake_miner, fake_login, web_auth, monkeypatch
+):
+    (tmp_path / "novnc" / "core").mkdir(parents=True)
+    (tmp_path / "novnc" / "core" / "rfb.js").write_text("x")
+    monkeypatch.setattr("src.web.app.NOVNC_DIR", tmp_path / "novnc")
+    app = create_app(fake_miner, fake_login, web_auth, LogBuffer())
+    with TestClient(app, base_url="http://localhost") as browser:
+        for query in ("", f"?v={auth_module.asset_version()}"):  # not part of that version
+            response = browser.get("/static/novnc/core/rfb.js" + query)
+            assert response.headers["cache-control"] == "public, max-age=86400"
+
+
+def test_version_is_read_from_pyproject(tmp_path, monkeypatch):
+    project = Path(__file__).parents[1] / "pyproject.toml"
+    version = tomllib.loads(project.read_text(encoding="utf-8"))["project"]["version"]
+    assert version == auth_module.VERSION
+
+    def missing(name):
+        raise PackageNotFoundError(name)
+
+    broken = tmp_path / "pyproject.toml"
+    for content in (None, "[project", "[project]\nname = 'x'"):
+        if content is not None:
+            broken.write_text(content)
+        monkeypatch.setattr("importlib.metadata.version", lambda name: f"{name} 1.2")
+        assert auth_module.read_version(broken) == "kickdropfarmer 1.2"
+        monkeypatch.setattr("importlib.metadata.version", missing)
+        assert auth_module.read_version(broken) == "0.0.0"
 
 
 def helper_code(client):
@@ -1314,7 +1900,74 @@ def test_snapshot_carries_link_state(fake_miner, fake_login):
     ]
     fake_miner.settings.link_state = {"org1": "owner_unlinked"}
     rows = snapshot(fake_miner, fake_login, LogBuffer())["campaigns"]
-    assert [(r["link_key"], r["link_state"]) for r in rows] == [
-        ("org1", "owner_unlinked"),
-        ("campaign:c2", None),
-    ]
+    assert [r["link_state"] for r in rows] == ["owner_unlinked", None]
+    assert all("link_key" not in r and "will_finish" not in r for r in rows)
+
+
+def _campaign(cid, **kw):
+    base = {"rewards": [Reward(cid + "-r", "Gold Case", "", 60)]}
+    c = Campaign(cid, cid, "active", None, NOW_H + timedelta(days=1), 1, "G", "", **{**base, **kw})
+    return c
+
+
+NOW_H = datetime(2026, 12, 1, 12, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("state", ["watching", "idle", "paused", "stopped", "signed_out"])
+def test_snapshot_needs_does_not_depend_on_the_miner_state(fake_miner, fake_login, state):
+    link = _campaign("l")
+    link.connect_url = "https://x.example"
+    refused = _campaign("r", rewards=[Reward("r-r", "Gold Case", "", 60, progress=1.0)])
+    fake_miner.campaigns = [link, refused]
+    fake_miner.refused = {"r"}
+    fake_miner.state, fake_miner.skipped = state, {}
+    fake_miner.ranking = lambda: Ranking(
+        [], frozenset(), {}, frozenset(), {"l": "needs an account link"}
+    )
+    data = snapshot(fake_miner, fake_login, LogBuffer(), NOW_H)
+    got = {c["id"]: (c["needs"], c["skip_code"]) for c in data["campaigns"]}
+    assert got == {"l": ("link", "link"), "r": ("refused", "")}
+
+
+def test_snapshot_ranking_reason_wins_over_the_older_miner_one(fake_miner, fake_login):
+    a, b, c, d = (_campaign(x) for x in "abcd")
+    fake_miner.campaigns = [a, b, c, d]
+    fake_miner.skipped = {  # a: stale, now blocked; b: in order, a pick reason; c, d: out of order
+        "a": "no live channel",
+        "b": "no live channel",
+        "c": "no live channel",
+        "d": "Kick refused its claim",
+    }
+    fake_miner.ranking = lambda: Ranking(
+        [b], frozenset(), {}, frozenset(), {"a": "all its channels are blocked"}
+    )
+    data = snapshot(fake_miner, fake_login, LogBuffer(), NOW_H)
+    got = {x["id"]: x["skip_reason"] for x in data["campaigns"]}
+    assert got == {"a": "all its channels are blocked", "b": "no live channel", "c": "", "d": ""}
+    # a ranked() code in miner.skipped for a campaign in order is stale: not shown
+    fake_miner.skipped = {"b": "all remaining rewards are ignored"}
+    data = snapshot(fake_miner, fake_login, LogBuffer(), NOW_H)
+    assert data["campaigns"][1]["skip_reason"] == ""
+
+
+def test_snapshot_watched_campaign_has_no_reason_and_sponsor_is_a_key(fake_miner, fake_login):
+    a = _campaign("a")
+    b = _campaign("b", organization_id="ORG")
+    fake_miner.campaigns = [a, b]
+    fake_miner.skipped = {"a": "no live channel"}
+    fake_miner.ranking = lambda: Ranking([a], frozenset(), {}, frozenset(), {})
+    fake_miner.target = Target(a, a.rewards[0], ChannelInfo("s", 1, 2, True, [1]))
+    data = snapshot(fake_miner, fake_login, LogBuffer(), NOW_H)
+    first, second = data["campaigns"]
+    assert first["skip_reason"] == "" and first["skip_code"] == ""
+    assert (first["sponsor"], second["sponsor"]) == ("campaign:a", "ORG")
+
+
+def test_snapshot_refused_reward_ignored_clears_needs_at_once(fake_miner, fake_login):
+    r = _campaign("r", rewards=[Reward("r-r", "Gold Case", "", 60, progress=1.0)])
+    fake_miner.campaigns, fake_miner.refused = [r], {"r"}
+    assert (
+        snapshot(fake_miner, fake_login, LogBuffer(), NOW_H)["campaigns"][0]["needs"] == "refused"
+    )
+    fake_miner.settings.ignored_rewards = ["Gold Case"]
+    assert snapshot(fake_miner, fake_login, LogBuffer(), NOW_H)["campaigns"][0]["needs"] == ""

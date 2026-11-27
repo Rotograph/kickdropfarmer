@@ -6,7 +6,14 @@ import pytest
 from curl_cffi.requests.exceptions import RequestException
 
 from src.config import Settings
-from src.discord import QUEUE_SIZE, RETRY_DELAY, valid_mention
+from src.discord import (
+    MAX_DROPPED,
+    MAX_PENDING,
+    MAX_SENT,
+    QUEUE_SIZE,
+    RETRY_DELAY,
+    valid_mention,
+)
 from src.kick.http import KickError
 from src.web.state import LogBuffer
 from tests.test_discord import URL, FakeResponse, drain, notifier
@@ -47,6 +54,72 @@ async def test_claims_are_never_dropped_by_a_full_queue():
         sender.notify("needs_link", f"l{i}", f"c{i}")
     assert sender.notify("claimed", "late", "r1") is True
     assert sender.queue.qsize() == QUEUE_SIZE + 1 and sender.dropped == 0
+
+
+async def test_a_claim_is_refused_only_when_a_long_outage_fills_the_backlog():
+    sender = notifier()
+    for i in range(MAX_PENDING):
+        assert sender.notify("claimed", f"m{i}", f"r{i}") is True
+    for _ in range(2):
+        assert sender.notify("claimed", "late", "late") is False
+    assert sender.queue.qsize() == MAX_PENDING == 500 and sender.dropped == 1
+    sender.queue.get_nowait()
+    assert sender.notify("claimed", "late", "late") is True  # not remembered as sent
+
+
+async def test_claims_waiting_for_their_retry_count_towards_the_backlog():
+    waiting = asyncio.Event()
+
+    async def sleep(seconds):
+        await waiting.wait()
+
+    sender = notifier(500, sleep=sleep)
+    for i in range(MAX_PENDING):
+        sender.notify("claimed", f"m{i}", f"r{i}")
+    task = asyncio.create_task(sender.run())
+    try:
+        await until(lambda: sender._retry)
+        assert sender.queue.qsize() + len(sender._retry) == MAX_PENDING
+        assert sender.notify("claimed", "late", "late") is False and sender.dropped == 1
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_backlog_is_delivered_in_order_after_an_outage():
+    sender = notifier(*[500] * 4)
+    for i in range(25):
+        sender.notify("claimed", f"c{i}", f"r{i}")
+    await drain(sender, 7)
+    assert delivered(sender, 4) == [f"c{i}" for i in range(25)]
+    assert sender.queue.empty() and not sender._retry
+
+
+def test_sent_keys_are_bounded_and_a_repeated_one_stays():
+    sender = notifier()
+    assert sender.notify("needs_link", "x", "repeated") is True
+    sender.queue.get_nowait()
+    for i in range(MAX_SENT + 50):
+        assert sender.notify("claimed", "x", f"r{i}") is True
+        sender.queue.get_nowait()
+        # the miner repeats this at each refresh: it must not go out again
+        assert sender.notify("needs_link", "x", "repeated") is False
+    assert len(sender._sent) == MAX_SENT == 2000
+    sender.clear("needs_link", "repeated")
+    sender.clear("needs_link", "never sent")
+    assert sender.notify("needs_link", "x", "repeated") is True
+
+
+def test_keys_of_dropped_messages_are_bounded():
+    sender = notifier()
+    for i in range(QUEUE_SIZE):
+        sender.notify("needs_link", "x", f"queued{i}")
+    for i in range(MAX_DROPPED + 50):
+        sender.notify("needs_link", "x", f"d{i}")
+    assert len(sender._dropped_keys) == MAX_DROPPED == 1000
+    assert sender.dropped == MAX_DROPPED + 50
+    sender.notify("needs_link", "x", f"d{MAX_DROPPED + 49}")  # a recent one still counts once
+    assert sender.dropped == MAX_DROPPED + 50
 
 
 async def test_other_events_still_capped():

@@ -1,29 +1,42 @@
 import random
+from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from src import selection
 from src.kick.http import KickError
 from src.kick.models import Campaign, ChannelInfo, LiveChannel, Reward
 from src.selection import (
     FINISH_GRACE,
+    FOLLOWED_EXTRA,
+    LINK_WAIT,
     MARGIN,
     StallDetector,
     Target,
+    campaign_room,
     can_finish,
-    eligible,
+    candidate_order,
     finish_info,
+    is_cooling,
     link_key,
+    needs,
     next_reward,
     pick_target,
     ranked,
     reachable_need,
+    skip_code,
     to_claim,
+    wanted_tiers,
 )
 
 
 NOW = datetime(2026, 10, 15, 12, tzinfo=UTC)
+
+
+def eligible(*args, **kw):
+    return ranked(*args, **kw).order
 
 
 def camp(cid, ends_in_h=24, channels=(), rewards=None, status="active", category=7):
@@ -73,6 +86,22 @@ def test_eligible_orders_by_end_and_filters():
 def test_next_reward_skips_done():
     c = camp("a", rewards=[Reward("1", "R", "", 60, 1.0), Reward("2", "R", "", 60, 0.2)])
     assert next_reward(c).id == "2"
+
+
+def test_a_zero_minute_reward_is_never_watched_for():
+    # parse_campaigns reads a missing required_units as 0, and no watch time can fill that.
+    broken, good = Reward("0", "Broken", "", 0), Reward("1", "Good", "", 60)
+    mixed, only = camp("mixed", rewards=[broken, good]), camp("only", rewards=[broken])
+    assert next_reward(mixed) is good and wanted_tiers(mixed, frozenset()) == {60: "Good"}
+    assert next_reward(only) is None and wanted_tiers(only, frozenset()) == {}
+    assert reachable_need(only, NOW) == 0
+    got = ranked([only, mixed], set(), NOW)
+    assert [c.id for c in got.order] == ["mixed"] and got.skipped == {}
+
+
+def test_a_finished_zero_minute_reward_is_still_claimed():
+    c = camp("a", rewards=[Reward("0", "Broken", "", 0, 1.0)])
+    assert [r.id for _, r in to_claim([c])] == ["0"]
 
 
 def test_to_claim_skips_claimed():
@@ -758,6 +787,53 @@ async def test_override_uses_the_campaign_list_spelling():
     assert target is None and api.calls == ["a"]
 
 
+def test_is_cooling():
+    failed = {"foo": 100.0, "category:7": 100.0}
+    assert is_cooling(failed, "Foo", 699.0) and not is_cooling(failed, "Foo", 700.0)
+    assert is_cooling(failed, "category:7", 100.0) and not is_cooling(failed, "bar", 100.0)
+    assert not is_cooling(failed, "foo", 110.0, cooldown=10)
+
+
+@pytest.mark.parametrize("stored", ["pick", "Pick", "PICK"])
+@pytest.mark.parametrize(
+    ("campaigns", "streams", "kw"),
+    [
+        ([camp("c", channels=["Pick"])], [], {}),
+        ([camp("c", channels=["pick"])], [], {}),
+        ([camp("c")], ["Pick"], {}),
+        ([camp("c")], [], {"followed": {"Pick"}}),
+        ([camp("c")], [], {"overrides": {"c": "pick"}}),
+        ([camp("c"), camp("d", channels=["Pick"])], [], {}),  # d's channel is a stack extra of c
+    ],
+    ids=["list", "lower-case list", "category result", "follow", "override", "stack extra"],
+)
+async def test_a_cooldown_counts_in_every_spelling(campaigns, streams, kw, stored):
+    api = RecordingAPI({"pick": live("pick"), "Pick": live("Pick")}, streams)
+    failed = {stored: 0.0}
+    assert await pick_target(campaigns, set(), api, failed, NOW, 1.0, **kw) is None
+    assert api.calls == [] and failed == {stored: 0.0}  # the miner reads its own keys back
+
+
+async def test_the_latest_of_two_spellings_decides_a_cooldown():
+    api = RecordingAPI({"pick": live("pick")})
+    for failed in ({"Pick": 900.0, "pick": 0.0}, {"pick": 900.0, "Pick": 0.0}):
+        c = camp("c", channels=["pick"])
+        assert await pick_target([c], set(), api, failed, NOW, 1000.0) is None
+    assert api.calls == []
+
+
+async def test_refusals_are_stored_in_lower_case():
+    api = OptionalRefusalAPI({"Fine": live("Fine", 8)}, refuse={"Loud": 429})
+    big = camp("BIG", 5, channels=["Loud", "Other"])
+    campaigns = [big, camp("small", channels=["Fine"], category=8)]
+    failed = {}
+    with pytest.raises(KickError):
+        await pick_target(campaigns, set(), api, failed, NOW, 5.0)
+    assert failed == {"loud": 5.0, "list:big": 5.0}
+    target = await pick_target(campaigns, set(), api, failed, NOW, 6.0)
+    assert target.channel.slug == "Fine" and api.calls == ["Loud", "Fine"]
+
+
 class OptionalRefusalAPI(RecordingAPI):
     def __init__(self, channels, category_streams=(), refuse=None):
         super().__init__(channels, category_streams)
@@ -834,6 +910,21 @@ def test_game_order_and_star_still_order_the_finishable_and_the_unfinishable():
     order = eligible([a, b, x, y], set(), NOW, {"a", "x"}, game_order=[2, 1])
     assert [c.id for c in order] == ["b", "a", "y", "x"]
     assert [c.id for c in eligible([a, b, x, y], set(), NOW, {"a", "x"})] == ["a", "b", "x", "y"]
+
+
+@pytest.mark.parametrize(
+    ("starts", "ends", "room"),
+    [
+        (None, 60, 65),
+        (-30, 60, 65),
+        (20, 60, 45),  # watching cannot start before the campaign does
+        (None, -10, -5),
+        (-30, None, float("inf")),
+    ],
+)
+def test_campaign_room(starts, ends, room):
+    start, end = (None if m is None else NOW + timedelta(minutes=m) for m in (starts, ends))
+    assert campaign_room(replace(camp("a"), starts_at=start, ends_at=end), NOW) == room
 
 
 def test_can_finish_grace_is_five_minutes():
@@ -1043,11 +1134,71 @@ async def test_the_follow_scan_keeps_a_current_followed_channel_in_a_later_campa
     assert (target.campaign.id, target.channel.slug) == ("second", "f2")
 
 
-async def test_a_current_channel_you_do_not_follow_outside_the_results_is_not_looked_up():
+async def test_the_watched_channel_stays_when_it_drops_out_of_the_category_results():
+    # The search returns the 24 busiest channels. A small one that slips to place 25 is still live
+    # and still earns, so leaving it would only cost a restart: one lookup decides instead of the
+    # list, as TwitchDropsMiner's refresh_watched_channel does.
     c = camp("x")
-    api = CountingAPI({"a": live("a"), "gone": live("gone")}, ["a"])
+    api = CountingAPI({"a": live("a"), "Gone": live("Gone")}, ["a"])
+    target = await pick_target([c], set(), api, {}, NOW, 0, current=cur(c, "Gone"))
+    assert target.channel.slug == "Gone"  # as spelled: Miner._same_watch compares the text
+    assert api.calls == ["category:7", "Gone"]
+
+
+@pytest.mark.parametrize(
+    "case", ["offline", "other_category", "blocked", "cooling", "flagged_offline", "other_campaign"]
+)
+async def test_a_watched_channel_outside_the_results_that_no_longer_qualifies_is_left(case):
+    c = camp("x")
+    gone = {"offline": ChannelInfo("gone", 1, None, False, []), "other_category": live("gone", 8)}
+    api = CountingAPI({"a": live("a"), "gone": gone.get(case, live("gone"))}, ["a"])
+    target = await pick_target(
+        [c],
+        set(),
+        api,
+        {"gone": 100.0} if case == "cooling" else {},
+        NOW,
+        200.0,
+        blocked={"gone"} if case == "blocked" else set(),
+        offline={"gone"} if case == "flagged_offline" else set(),
+        current=cur(camp("other") if case == "other_campaign" else c, "gone"),
+    )
+    assert target.channel.slug == "a"
+    assert ("gone" in api.calls) == (case in gone)
+
+
+async def test_a_followed_channel_beats_the_watched_one_outside_the_results():
+    c = camp("x")
+    api = CountingAPI({s: live(s) for s in ("a", "f", "gone")}, ["a", "f"])
+    target = await pick_target([c], set(), api, {}, NOW, 0, followed={"f"}, current=cur(c, "gone"))
+    assert target.channel.slug == "f" and "gone" not in api.calls
+
+
+@pytest.mark.parametrize("status", [0, 403, 429, 503])
+async def test_a_failed_lookup_of_the_watched_channel_outside_the_results_keeps_it(status):
+    c, failed = camp("x"), {}
+    api = CountingAPI({"a": live("a"), "gone": KickError(status)}, ["a"])
+    current = cur(c, "gone")
+    target = await pick_target([c], set(), api, failed, NOW, 0, current=current)
+    assert target.channel is current.channel and failed == {}
+
+
+async def test_a_refused_extra_does_not_move_the_watched_channel():
+    # Kick refused the extra f, which ends the extras of this pick; the watch is not one of them.
+    c = camp("x")
+    api = CountingAPI({"a": live("a"), "f": KickError(429), "gone": live("gone")}, ["a"])
+    target = await pick_target([c], set(), api, {}, NOW, 0, followed={"f"}, current=cur(c, "gone"))
+    assert target.channel.slug == "gone" and api.calls == ["category:7", "f", "gone"]
+
+
+async def test_the_watched_channel_stays_when_the_category_search_fails():
+    class FailingSearchAPI(CountingAPI):
+        async def live_in_category(self, category_id, limit=24):
+            raise KickError(503)
+
+    c, api = camp("x"), FailingSearchAPI({"gone": live("gone")})
     target = await pick_target([c], set(), api, {}, NOW, 0, current=cur(c, "gone"))
-    assert target.channel.slug == "a" and "gone" not in api.calls
+    assert target.channel.slug == "gone"
 
 
 @pytest.mark.parametrize("status", [500, 429, 403])
@@ -1248,6 +1399,189 @@ async def test_a_followed_channel_in_a_later_campaign_beats_a_stack_fallback():
     assert slug == "f" and skipped["a"] == "a channel you follow is live in another campaign"
 
 
+async def test_a_follow_flagged_offline_but_already_looked_up_is_not_skipped_in_the_scan():
+    # f is in category 7's result, so its lookup is done: it is live in category 8, for H3's scan
+    campaigns = [camp("A", 5), camp("H3", 24, channels=["f"], category=8)]
+    channels = {"a": live("a"), "f": live("f", category=8)}
+    slug, api = await stack_pick(campaigns, ["f", "a"], channels, followed={"f"}, offline={"f"})
+    assert slug == "f" and api.looked_up.count("f") == 1
+
+
+async def test_the_owners_pick_flagged_offline_is_still_looked_up_in_the_scan():
+    # p is the owner's pick for H3 and a follow Kick flags offline, but it is live; H3's own
+    # list holds it, so the scan must not skip it as an offline list channel
+    campaigns = [camp("A", 5), camp("H3", 24, channels=["p"], category=8)]
+    channels = {"a": live("a"), "p": live("p", category=8)}
+    slug, _ = await stack_pick(
+        campaigns, ["a"], channels, followed={"p"}, offline={"p"}, overrides={"H3": "p"}
+    )
+    assert slug == "p"
+
+
+@pytest.mark.parametrize(("pick_live", "want"), [(True, "o"), (False, "a")])
+async def test_a_pick_in_a_later_campaign_is_found_without_follows(pick_live, want):
+    off = ChannelInfo("o", 1, None, False, [])
+    api = CountingAPI({"a": live("a"), "b": live("b"), "o": live("o") if pick_live else off})
+    first, second, skipped = camp("first", 5, channels="a"), camp("second", channels="bo"), {}
+    target = await pick_target(
+        [first, second], set(), api, {}, NOW, 0, overrides={"second": "o"}, skipped=skipped
+    )
+    assert target.channel.slug == want and api.calls == ["a", "o"]
+    reason = {"first": "your channel pick is live in another campaign"}
+    assert skipped == (reason if pick_live else {})
+
+
+@pytest.mark.parametrize(
+    ("second", "kw"),
+    [
+        (camp("second", 48, channels="b"), {}),
+        (camp("second", 48, category=8), {"blocked": {"o"}}),
+        (camp("second", 48, category=8), {"failed": {"O": 0.0}}),
+        (hopeless("second", category=8), {}),
+    ],
+    ids=["not on its list", "blocked", "cooling", "other tier"],
+)
+async def test_a_pick_that_cannot_be_taken_costs_no_request(second, kw):
+    api = CountingAPI({"a": live("a"), "o": live("o", 8)}, ["o"])
+    args = {"failed": {}, "overrides": {"second": "o"}, **kw}
+    first = camp("first", 5, channels="a")
+    target = await pick_target([first, second], set(), api, now=NOW, clock=1.0, **args)
+    assert target.channel.slug == "a" and api.calls == ["a"]
+
+
+async def test_a_pick_that_would_cost_a_deadline_is_not_taken():
+    specs = [("A", 200, 245), ("B", 150, 185)]
+    target = await scan_pick(specs, {"a", "b"}, overrides={"B": "b"})
+    assert target.campaign.id == "A"
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"offline": {"f", "g"}},
+        {"offline": {"f"}, "blocked": {"g"}},
+        {"offline": {"g"}, "failed": {"F": 0.0}},
+    ],
+)
+async def test_follows_that_cannot_be_watched_cost_no_category_search(kw):
+    api = CountingAPI({"a": live("a")}, ["a"])
+    first, second = camp("first", 5, channels="a"), camp("second", 48, category=8)
+    args = {"failed": {}, "followed": {"F", "g"}, **kw}
+    target = await pick_target([first, second], set(), api, now=NOW, clock=1.0, **args)
+    assert target.channel.slug == "a" and api.calls == ["a"]
+
+
+async def test_a_follow_this_pick_already_looked_up_costs_no_category_search():
+    # first lists f, which streams in second's category: its lookup is all the scan needs.
+    api = CountingAPI({"f": live("f", 8), "a": live("a")}, ["busy"])
+    first, second = camp("first", 5, channels="fa"), camp("second", 48, category=8)
+    seen, listings = {}, {}
+    target = await pick_target(
+        [first, second], set(), api, {}, NOW, 0, followed={"F"}, seen=seen, listings=listings
+    )
+    assert (target.campaign.id, target.channel.slug) == ("second", "f")
+    assert api.calls == ["f", "a"]
+    assert [(row.slug, row.live) for row in seen["second"]] == [("f", True)]
+    assert listings == {}  # the one known channel is not the category's result
+
+
+@pytest.mark.parametrize(
+    ("kw", "searches"),
+    [
+        ({"followed": {"f", "g"}}, True),
+        ({"followed": {"f"}, "overrides": {"second": "g"}}, True),
+        ({"followed": {"f", "g"}, "offline": {"g"}}, False),
+        ({"followed": {"f", "g"}, "blocked": {"g"}}, False),
+        ({"followed": {"f", "g"}, "failed": {"G": 0.0}}, False),
+        ({"followed": {"f"}, "overrides": {"second": "g"}, "failed": {"G": 0.0}}, False),
+    ],
+    ids=["follow", "pick", "offline follow", "blocked follow", "cooling follow", "cooling pick"],
+)
+async def test_the_scan_searches_only_for_a_channel_it_has_not_looked_up(kw, searches):
+    # f is known (live in a third category), so only g can make the search worth a request.
+    api = CountingAPI({"f": live("f", 9), "a": live("a"), "g": live("g", 8)}, ["g"])
+    first, second = camp("first", 5, channels="fa"), camp("second", 48, category=8)
+    args = {"failed": {}, **kw}
+    target = await pick_target([first, second], set(), api, now=NOW, clock=1.0, **args)
+    assert target.channel.slug == ("g" if searches else "a")
+    assert api.calls == ["f", "a", *(["category:8", "g"] if searches else [])]
+
+
+async def test_a_known_follow_is_found_past_the_cap_on_extras():
+    # z is in category 7's results but streams in category 8. Without a search it would be the
+    # last of eleven follows to try for second, one past the cap.
+    names = [f"f{i:02}" for i in range(FOLLOWED_EXTRA)]
+    off = {s: ChannelInfo(s, 1, None, False, []) for s in names}
+    api = CountingAPI({**off, "z": live("z", 8), "a": live("a")}, ["z", "a"])
+    first, second = camp("first", 5), camp("second", 48, category=8)
+    target = await pick_target([first, second], set(), api, {}, NOW, 0, followed={*names, "z"})
+    assert (target.campaign.id, target.channel.slug) == ("second", "z")
+    assert "category:8" not in api.calls
+
+
+async def test_a_given_ranking_is_used_as_it_is(monkeypatch):
+    a, b = camp("a", 2, channels="x"), camp("b", 48, channels="y")
+    api, skipped = CountingAPI({"x": live("x"), "y": live("y")}), {}
+    ranking = ranked([a, b], set(), NOW, refused={"a"})
+    monkeypatch.setattr(selection, "ranked", None)  # a second ranking would raise
+    target = await pick_target([a, b], set(), api, {}, NOW, 0, ranking=ranking, skipped=skipped)
+    assert target.campaign is b and skipped == {"a": "Kick refused its claim"}
+
+
+async def test_picks_of_one_pass_share_their_lookups():
+    off = ChannelInfo("a", 1, None, False, [])
+    api = CountingAPI({"a": off, "b": live("b")}, ["a", "b"])
+    infos, listings = {}, {}
+    for calls in (["category:7", "a", "b"], []):
+        target = await pick_target(
+            [camp("c")], set(), api, {}, NOW, 0, infos=infos, listings=listings
+        )
+        assert target.channel is infos["b"] and api.calls == calls
+        api.calls.clear()
+    assert set(infos) == {"a", "b"} and [c.slug for c in listings[7]] == ["a", "b"]
+
+
+async def test_a_pick_checks_each_campaign_once(monkeypatch):
+    # Once for ranked, once for the pick: not once per pair of campaigns.
+    calls = Counter()
+
+    def count(name):
+        real = getattr(selection, name)
+
+        def counted(campaign, *args):
+            calls[name, campaign.id] += 1
+            return real(campaign, *args)
+
+        monkeypatch.setattr(selection, name, counted)
+
+    count("can_finish")
+    count("wanted_tiers")
+    campaigns = [camp(f"c{i}", 24 + i, channels=[f"s{i}"] * (i % 2)) for i in range(8)]
+    await pick_target(campaigns, set(), RecordingAPI({}), {}, NOW, 0, followed={"f"})
+    assert {calls["can_finish", c.id] for c in campaigns} == {2}
+    assert {calls["wanted_tiers", c.id] for c in campaigns} == {1}
+
+
+def test_candidate_order_takes_follows_already_in_lower_case():
+    def order(followed, **kw):
+        return candidate_order(camp("c"), ["A", "b"], None, followed, set(), lambda s: False, **kw)
+
+    assert order({"B", "X"}) == ["b", "x", "A"]
+    assert order(frozenset(), fav={"b", "x"}) == ["b", "x", "A"]
+
+
+@pytest.mark.parametrize("earlier", [[], [camp("dark", 5, category=8)]])
+async def test_a_429_on_the_last_campaigns_list_does_not_cool_the_list(earlier):
+    # the list cooldown exists to reach later campaigns; with none, x3 is next pass's pick
+    c = camp("A", channels=["x1", "x2", "x3"])
+    channels = {"x1": ChannelInfo("x1", 1, 2, False, [7]), "x2": KickError(429), "x3": live("x3")}
+    api, failed = StackAPI(channels), {}
+    with pytest.raises(KickError):
+        await pick_target([*earlier, c], set(), api, failed, NOW, 0)
+    target = await pick_target([*earlier, c], set(), api, failed, NOW, 300)
+    assert target is not None and target.channel.slug == "x3"
+
+
 async def test_a_running_stack_extra_keeps_its_slot_past_the_cap():
     # a watches b, an extra for b's campaign; three new listed campaigns sort before b by name.
     a = camp("a", 2)
@@ -1397,6 +1731,18 @@ def test_at_risk_keeps_lower_tiers():
     r = rank_specs(("A", 200, 205), ("R", 30, 100), ("Z", 2000, None))
     check(r, ["A", "R", "Z"], (), ("R",))
     assert r.at_risk["R"].reach is None
+
+
+def test_the_blocker_is_the_highest_campaign_in_the_way():
+    # Without A or without B, C fits; B has the earlier deadline, A the higher priority.
+    r = rank_specs(("A", 60, 250), ("B", 60, 200), ("C", 220, 300))
+    assert r.at_risk["C"].blocker == "A"
+
+
+def test_equal_deadlines_keep_the_priority_order():
+    check(
+        rank_specs(("X", 300, D60), ("A", 180, 400), ("B", 180, 400)), ["A", "B", "X"], ("A", "B")
+    )
 
 
 def test_higher_keeps_margin():
@@ -1613,7 +1959,10 @@ def test_skip_reason_precedence():
     assert got.skipped == {"b": "needs an account link"}
     c = replace(sponsor("c"), rewards=[Reward("c-r", "R", "", 60)])
     got = ranked([c], set(), NOW, ignored=ignore, links={"O1": "unlinked"})
-    assert got.skipped == {"c": "link your Acme account first"}
+    assert got.skipped == {"c": "all remaining rewards are ignored"}
+    c = replace(c, connect_url="https://x.example")
+    got = ranked([c], set(), NOW, ignored=ignore, links={"O1": "unlinked"})
+    assert got.skipped == {"c": "all remaining rewards are ignored"}
     # nothing else: ignored rewards
     d = replace(camp("d"), rewards=only)
     got = ranked([d], set(), NOW, ignored=ignore)
@@ -1621,6 +1970,73 @@ def test_skip_reason_precedence():
     # a disabled campaign shows no reason
     got = ranked([b], {"b"}, NOW, links={}, refused=frozenset({"b"}))
     assert got.order == [] and got.skipped == {}
+
+
+def test_ranked_skips_a_campaign_whose_channels_are_all_blocked():
+    blocked = frozenset({"x", "y"})
+    full = camp("full", channels=["X", "y"])  # slugs match in any case
+    partly = camp("partly", channels=["x", "z"])
+    category = camp("category")  # no channel list: nothing to block here
+    got = ranked([full, partly, category], set(), NOW, blocked=blocked)
+    assert got.skipped == {"full": "all its channels are blocked"}
+    assert [c.id for c in got.order] == ["partly", "category"]
+    # the owner's own choices come first: the priority list, then the block list
+    got = ranked([full], set(), NOW, game_order=[9], unlisted="skip", blocked=blocked)
+    assert got.skipped == {"full": "not in your priority list"}
+    linked = replace(full, connect_url="https://x.example")
+    for c, kw in (
+        (full, {"refused": frozenset({"full"})}),
+        (linked, {"links": {}}),
+        (full, {"ignored": frozenset({"r"})}),
+    ):
+        got = ranked([c], set(), NOW, blocked=blocked, **kw)
+        assert got.skipped == {"full": "all its channels are blocked"}
+
+
+@pytest.mark.parametrize(
+    "kw", [{"blocked": frozenset({"a"})}, {"held": {"A": NOW + timedelta(minutes=10)}}]
+)
+def test_a_skipped_campaign_no_longer_blocks_another(kw):
+    specs = [spec_campaign(0, ("A", 200, 245)), spec_campaign(1, ("B", 150, 185))]
+    order = [c.category_id for c in specs]
+    assert ranked(specs, set(), NOW, game_order=order).at_risk["B"].blocker == "A"
+    got = ranked(specs, set(), NOW, game_order=order, **kw)
+    assert got.at_risk == {} and [c.id for c in got.order] == ["B"]
+
+
+def test_a_held_campaign_is_left_out_until_its_hold_ends():
+    a, b, until = camp("a", 2), camp("b", 48), NOW + timedelta(minutes=10)
+    held = {"a": until, "not listed any more": until}
+    got = ranked([a, b], set(), NOW, held=held)
+    assert [c.id for c in got.order] == ["b"]
+    assert got.skipped == {"a": "no progress credited; retrying later"}
+    got = ranked([a, b], set(), until, held=held)
+    assert [c.id for c in got.order] == ["a", "b"] and got.skipped == {}
+
+
+def test_a_hold_is_the_last_reason_to_skip_a_campaign():
+    held = {"full": NOW + timedelta(minutes=10)}
+    full = camp("full", channels=["x"])
+    linked = replace(full, connect_url="https://x.example")
+    for c, kw, reason in (
+        (full, {"game_order": [9], "unlisted": "skip"}, "not in your priority list"),
+        (full, {"blocked": frozenset({"x"})}, "all its channels are blocked"),
+        (full, {"refused": frozenset({"full"})}, "Kick refused its claim"),
+        (full, {"ignored": frozenset({"r"})}, "all remaining rewards are ignored"),
+        (linked, {"links": {}}, "needs an account link"),
+    ):
+        assert ranked([c], set(), NOW, held=held, **kw).skipped == {"full": reason}
+
+
+async def test_the_pick_leaves_a_watched_campaign_that_is_held():
+    a, b = camp("a", 2, channels="x"), camp("b", 48, channels="y")
+    api, skipped = CountingAPI({"x": live("x"), "y": live("y")}), {}
+    held = {"a": NOW + timedelta(minutes=10)}
+    target = await pick_target(
+        [a, b], set(), api, {}, NOW, 0, skipped=skipped, current=cur(a, "x"), held=held
+    )
+    assert target.campaign is b and api.calls == ["y"]
+    assert skipped == {"a": "no progress credited; retrying later"}
 
 
 async def test_pick_target_reports_the_link_reason():
@@ -1673,3 +2089,162 @@ async def test_every_failed_lookup_keeps_its_reason():
     skipped = {}
     assert await pick_target([c], set(), LookupFailsAPI({}), {}, NOW, 0.0, skipped=skipped) is None
     assert skipped == {"s": "channel lookup failed"}
+
+
+def rate_limited_list(status):
+    """big lists x1 (offline), x2 and x3 (both answer `status`); small mines category 8."""
+    off = ChannelInfo("x1", 1, 2, False, [7])
+    api = CountingAPI(
+        {"x1": off, "x2": KickError(status), "x3": KickError(status), "s": live("s", 8)}, ["s"]
+    )
+    big = camp("big", 5, channels=["x1", "x2", "x3"])
+    return api, big, camp("small", 48, category=8)
+
+
+async def test_a_rate_limited_channel_list_is_skipped_so_the_next_campaign_is_reached():
+    api, big, small = rate_limited_list(429)
+    failed, skipped = {}, {}
+    with pytest.raises(KickError):
+        await pick_target([big, small], set(), api, failed, NOW, 0.0, skipped=skipped)
+    api.calls.clear()
+    target = await pick_target([big, small], set(), api, failed, NOW, 300.0, skipped=skipped)
+    assert target.channel.slug == "s" and "x3" not in api.calls
+    assert skipped == {"big": "Kick refused the channel search"}
+
+
+async def test_a_forbidden_channel_in_a_list_does_not_cool_down_the_whole_list():
+    api, big, small = rate_limited_list(403)
+    api.channels["x3"] = live("x3")
+    failed = {}
+    with pytest.raises(KickError):
+        await pick_target([big, small], set(), api, failed, NOW, 0.0)
+    target = await pick_target([big, small], set(), api, failed, NOW, 300.0)
+    assert target.channel.slug == "x3"
+
+
+async def test_a_cooled_channel_list_keeps_the_running_watch():
+    api, big, small = rate_limited_list(429)
+    api.channels["x1"] = live("x1")
+    target = await pick_target(
+        [big, small], set(), api, {"list:big": 0.0}, NOW, 300.0, current=cur(big, "x1")
+    )
+    assert target.channel.slug == "x1"
+
+
+SKIP_ROWS = [
+    ("", ""),
+    ("not in your priority list", "game_not_listed"),
+    ("all its channels are blocked", "channels_blocked"),
+    ("all remaining rewards are ignored", "rewards_ignored"),
+    ("needs an account link", "link"),
+    ("link your Acme account first", "link"),
+    ("link your sponsor account first", "link"),
+    ("Kick refused its claim", "refused"),
+    ("no progress credited; retrying later", "uncredited"),
+    ("no live channel", "no_live_channel"),
+    ("live channels on cooldown", "cooldown"),
+    ("all live channels are blocked", "live_blocked"),
+    ("its channels are live, but not in Rust", "other_category"),
+    ("channel lookup failed", "lookup_failed"),
+    ("Kick refused the channel search", "search_refused"),
+    ("your channel pick is live in another campaign", "pick_elsewhere"),
+    ("a channel you follow is live in another campaign", "follow_elsewhere"),
+]
+
+
+@pytest.mark.parametrize(("reason", "code"), SKIP_ROWS)
+def test_skip_code(reason, code):
+    assert skip_code(reason) == code
+
+
+def test_every_reason_of_ranked_has_a_code():
+    ignore = frozenset({"r"})
+    link = replace(sponsor("l"), connect_url="https://x.example")
+    cases = [
+        (camp("a", category=9), {"game_order": [7], "unlisted": "skip"}),
+        (camp("b", channels=["x"]), {"blocked": frozenset({"x"})}),
+        (camp("c"), {"refused": frozenset({"c"})}),
+        (link, {"links": {}}),
+        (replace(sponsor("d"), rewards=[Reward("d-r", "R", "", 60)]), {"ignored": ignore}),
+        (camp("e"), {"held": {"e": NOW + timedelta(minutes=10)}}),
+    ]
+    codes = set()
+    for c, kw in cases:
+        got = ranked([c], set(), NOW, **kw).skipped
+        assert got and skip_code(got[c.id]) != ""
+        codes.add(skip_code(got[c.id]))
+    assert len(codes) == 6
+
+
+def done_reward(name="Gold Case", **kw):
+    return Reward("d-" + name, name, "", 60, progress=1.0, **kw)
+
+
+def needs_of(c, reason="", *, disabled=(), refused=(), ignored=frozenset(), now=NOW):
+    return needs(c, now, reason, disabled=set(disabled), refused=set(refused), ignored=ignored)
+
+
+def waiting(**kw):
+    """A campaign with a finished reward that waits for an account link."""
+    return replace(camp("a", rewards=[done_reward()], **kw), connect_url="https://x.example")
+
+
+def test_needs_link_ends_when_the_waiting_reward_is_ignored():
+    ignored = frozenset({"gold case"})  # connect_url itself stays until the next refresh
+    assert needs_of(waiting(), "all remaining rewards are ignored", ignored=ignored) == ""
+    assert needs_of(waiting(status="expired", ends_in_h=-24), ignored=ignored) == ""
+    # another reward is still blocked by the link
+    assert needs_of(waiting(), "needs an account link", ignored=ignored) == "link"
+
+
+def test_needs_switched_off_is_empty_even_when_ended_with_a_link():
+    c = waiting(status="expired", ends_in_h=-24)
+    assert needs_of(c) == "link"
+    assert needs_of(c, disabled={"a"}) == ""
+    assert (
+        needs_of(replace(c, status="active", ends_at=NOW + timedelta(hours=1)), disabled={"a"})
+        == ""
+    )
+
+
+def test_needs_open_with_connect_url_is_link_also_when_the_game_is_not_listed():
+    c = waiting()
+    assert needs_of(c) == "link"
+    assert needs_of(c, "not in your priority list") == "link"
+
+
+def test_needs_ended_with_connect_url_waits_seven_days():
+    assert timedelta(days=7) == LINK_WAIT
+    c = waiting(status="expired", ends_in_h=-6 * 24)
+    assert needs_of(c) == "link"
+    assert needs_of(replace(c, ends_at=NOW - timedelta(days=8))) == ""
+    assert needs_of(replace(c, ends_at=None)) == ""  # no end date: no exception, no needs
+
+
+def test_needs_link_reason_but_not_when_only_ignored_rewards_are_left():
+    c = sponsor("a")
+    assert needs_of(c, "link your Acme account first") == "link"
+    assert needs_of(c, "needs an account link") == "link"
+    assert needs_of(c, "all remaining rewards are ignored") == ""
+    assert needs_of(c, "no live channel") == ""
+
+
+def test_needs_refused_while_a_finished_reward_is_wanted():
+    c = replace(camp("a", rewards=[done_reward()]))
+    assert needs_of(c, "Kick refused its claim", refused={"a"}) == "refused"
+    assert needs_of(c, refused={"a"}) == "refused"  # read from refused, not from the reason
+    assert needs_of(c, refused={"a"}, ignored=frozenset({"gold case"})) == ""
+    assert needs_of(c) == ""
+    ended = replace(c, status="expired", ends_at=NOW - timedelta(hours=1))
+    assert needs_of(ended, refused={"a"}) == ""
+    linked = replace(c, connect_url="https://x.example")
+    assert needs_of(linked, refused={"a"}) == "link"
+
+
+def test_needs_not_started_is_empty():
+    c = replace(
+        camp("a", rewards=[done_reward()]),
+        starts_at=NOW + timedelta(days=1),
+        connect_url="https://x.example",
+    )
+    assert needs_of(c, refused={"a"}) == ""

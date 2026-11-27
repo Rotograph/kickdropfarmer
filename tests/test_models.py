@@ -1,13 +1,18 @@
 # Fixtures captured from public endpoints; progress.json is synthetic, in the shape of Kick's progress response.
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from src.kick.models import (
+    Campaign,
     CaseReward,
+    Challenge,
+    ChannelInfo,
     LiveChannel,
+    Reward,
     _time,
     apply_progress,
     parse_campaigns,
@@ -67,13 +72,13 @@ def far_future(starts_at, ends_at, units=None, progress=None):
     ],
 )
 def test_extreme_campaign_values_do_not_overflow(starts_at, ends_at, units, progress):
-    from src.selection import can_finish, eligible, finish_info
+    from src.selection import can_finish, finish_info, ranked
 
     campaign = far_future(starts_at, ends_at, units, progress)
     now = datetime(2026, 1, 5, tzinfo=UTC)
     can_finish(campaign, now)
     finish_info(campaign, now)
-    eligible([campaign], set(), now)
+    ranked([campaign], set(), now)
     assert all(0 <= r.required_units <= 10**7 and 0 <= r.progress <= 1 for r in campaign.rewards)
 
 
@@ -195,6 +200,23 @@ def test_parse_followed_keeps_only_a_bool_live_flag():
 def test_parse_channel_offline():
     info = parse_channel("x", {"id": 5, "livestream": None})
     assert info == info.__class__("x", 5, None, False, [])
+
+
+@pytest.mark.parametrize(
+    ("channel_id", "stream_id", "is_live"),
+    [
+        (1, 9, True),
+        (None, 9, False),
+        ("1", 9, False),
+        (0, 9, False),
+        (-5, 9, False),
+        (1, None, False),
+        (1, "9", False),
+    ],
+)
+def test_a_channel_is_live_only_with_numeric_ids(channel_id, stream_id, is_live):
+    payload = {"id": channel_id, "livestream": {"id": stream_id, "is_live": True}}
+    assert parse_channel("a", payload).is_live is is_live
 
 
 def test_parse_livestreams_fixture_rows():
@@ -385,7 +407,7 @@ def test_parse_challenges_rejects_ids_that_are_not_text_or_int(cid):
 
 def test_parse_challenges_reads_the_period_end_tolerantly():
     assert [c.ends_at for c in parse_challenges(load("challenges.json"))] == [
-        "2026-01-05T00:00:00Z",
+        "2027-01-05T00:00:00Z",
         "",
         "",
         "",
@@ -393,6 +415,47 @@ def test_parse_challenges_reads_the_period_end_tolerantly():
     for period in (None, "x", [], {"ends_at": 5}, {"ends_at": None}, {}):
         (item,) = parse_challenges({"data": [{"id": "a", "active_period": period}]})
         assert item.ends_at == ""
+
+
+def test_parse_challenges_seasonal_crate_period_is_its_window():
+    # Kick's web JS: active_period spans the event, window is today's period.
+    crate = {
+        "id": "x",
+        "featured": True,
+        "description": "Watch 3 hours",
+        "active_period": {"starts_at": "2026-12-11T00:00:00Z", "ends_at": "2026-12-26T00:00:00Z"},
+        "window": {"starts_at": "2026-12-12T00:00:00Z", "ends_at": "2026-12-13T00:00:00Z"},
+    }
+    (item,) = parse_challenges({"data": [crate]})
+    assert (item.ends_at, item.featured, item.description, item.seasonal) == (
+        "2026-12-13T00:00:00Z",
+        True,
+        "Watch 3 hours",
+        True,
+    )
+    # Kick's JS: no active_period start or end is the plain daily reward.
+    for period in (None, {}, {"ends_at": None}, {"starts_at": 5}, "x"):
+        (item,) = parse_challenges({"data": [{"id": "d", "active_period": period}]})
+        assert item.seasonal is False
+    for window in (None, "x", []):  # no window: the event end, as before
+        bad = {**crate, "featured": "yes", "description": 7, "window": window}
+        (item,) = parse_challenges({"data": [bad]})
+        assert (item.ends_at, item.featured, item.description) == (
+            "2026-12-26T00:00:00Z",
+            False,
+            "",
+        )
+    # An empty window (only nulls) says nothing: the event end, as without one.
+    for window in ({}, {"ends_at": None}, {"starts_at": None, "ends_at": None}):
+        (item,) = parse_challenges({"data": [{**crate, "window": window}]})
+        assert item.ends_at == "2026-12-26T00:00:00Z"
+    # A window with values but no readable end: the UTC day (""), never the whole event.
+    for window in ({"ends_at": 5}, {"ends_at": "soon"}, {"ends_at": "  "}, {"starts_at": "x"}):
+        (item,) = parse_challenges({"data": [{**crate, "window": window}]})
+        assert item.ends_at == ""
+    # nothing readable: "" makes the miner key the case on the UTC day
+    nothing = {"id": "a", "window": {"ends_at": "soon"}, "active_period": {"ends_at": "later"}}
+    assert parse_challenges({"data": [nothing]})[0].ends_at == ""
 
 
 def test_parse_challenges_reads_the_watch_minutes():
@@ -580,19 +643,6 @@ def test_case_reward_text(reward, text):
     assert reward.text == text
 
 
-def test_parse_challenges_logs_condition_field_names_once_and_no_values(caplog):
-    import src.kick.models as models
-
-    models._case_condition_logged = False
-    payload = load("challenges.json")
-    payload["data"][2]["condition"].update({"type": "watch", "secret": "VALUE-123"})
-    with caplog.at_level("INFO", logger="src.kick.models"):
-        parse_challenges(payload)
-        parse_challenges(payload)
-    lines = [r.getMessage() for r in caplog.records if "Case condition fields" in r.getMessage()]
-    assert lines == ["Case condition fields: ['secret', 'type']"]
-
-
 def test_parse_challenge_reward_logs_field_names_once_and_no_values(caplog):
     import src.kick.models as models
 
@@ -687,3 +737,66 @@ def test_parse_points_shapes():
     ]
     for payload, want in cases:
         assert parse_points(payload) == want, payload
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        Reward("r", "R", "", 60),
+        Campaign("c", "C", "active", None, None, None, "", ""),
+        ChannelInfo("s", 1, 2, True, []),
+        LiveChannel("s", None, "", None),
+        Challenge("c", "C", "claimable", "daily"),
+        CaseReward(),
+    ],
+)
+def test_models_have_slots(item):
+    assert not hasattr(item, "__dict__")
+
+
+def test_challenge_period_end_is_parsed_once_and_stays_out_of_the_signature():
+    first, second = "2026-12-13T00:00:00Z", "2026-12-14T00:00:00Z"
+    case = Challenge("c", "C", "claimable", "daily", first, 30, 10, True, "text", True)
+    assert (case.threshold, case.seasonal) == (30, True)  # positional arguments as before
+    assert case.period_end == datetime(2026, 12, 13, tzinfo=UTC)
+    assert case.period_end is case.period_end
+    assert replace(case, ends_at=second).period_end == datetime(2026, 12, 14, tzinfo=UTC)
+    assert replace(case, ends_at="soon").period_end is None
+    same = Challenge("c", "C", "claimable", "daily", first, 30, 10, True, "text", True)
+    assert case == same and hash(case) == hash(same)
+    assert "period_end" not in repr(case)
+
+
+BAD_IDS = [None, True, False, 0, 1.5, "", "..", [], ["c"], {}, {"id": "c"}]
+
+
+@pytest.mark.parametrize("bad", BAD_IDS)
+def test_parse_campaigns_skips_ids_that_are_not_text_or_a_number(bad):
+    rewards = [{"id": bad}, {"id": "r"}, {"id": 7}]
+    rows = [{"id": bad}, {"id": "c", "rewards": rewards, "organization": {"id": bad}}, {"id": 5}]
+    campaigns = parse_campaigns({"data": rows})
+    assert [c.id for c in campaigns] == ["c", "5"]
+    assert [r.id for r in campaigns[0].rewards] == ["r", "7"]
+    assert campaigns[0].organization_id == ""
+
+
+@pytest.mark.parametrize("bad", BAD_IDS)
+def test_apply_progress_never_matches_a_broken_id(bad):
+    # A missing id was read as the text "None", which can be the id of something else.
+    rewards = [Reward(str(bad) or "-", "R", "", 60) for _ in range(2)]
+    campaigns = [
+        Campaign(cid, "C", "active", None, None, None, "", "", [reward])
+        for cid, reward in zip((str(bad) or "-", "c"), rewards, strict=True)
+    ]
+    items = [{"id": bad, "progress": 1}]
+    apply_progress(
+        campaigns, {"data": [{"id": bad, "rewards": items}, {"id": "c", "rewards": items}]}
+    )
+    assert [r.progress for r in rewards] == [0, 0]
+
+
+def test_apply_progress_matches_numeric_ids_and_skips_junk_rows():
+    (campaign,) = parse_campaigns({"data": [{"id": 5, "rewards": [{"id": "7"}]}]})
+    good = {"id": "5", "rewards": [None, 3, "x", [], {"id": 7, "progress": 0.5, "claimed": True}]}
+    apply_progress([campaign], {"data": [None, 5, "5", [], {}, good]})
+    assert (campaign.rewards[0].progress, campaign.rewards[0].claimed) == (0.5, True)

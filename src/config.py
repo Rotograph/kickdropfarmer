@@ -23,7 +23,7 @@ def write_json(path: Path, data, **dump_args) -> None:
     fd, name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(data, stream, **dump_args)
+            json.dump(data, stream, allow_nan=False, **dump_args)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
@@ -35,7 +35,7 @@ MAX_GAMES = 200
 MAX_GAME_ID = 2**53 - 1  # a JSON number the dashboard keeps exact
 MAX_PAUSE = timedelta(days=7)
 MAX_GAME_NAME = 100
-MAX_LISTED = 200  # blocked channels and ignored rewards
+MAX_LISTED = 200  # blocked channels, ignored rewards and channel overrides
 MAX_IDLE = 50  # ranked idle watch channels
 MAX_REWARD_NAME = 100
 MAX_LINKS = 200  # link_state entries
@@ -79,13 +79,23 @@ def parse_channel(text: str) -> str | None:
     return _clean_slug(parts[0])
 
 
+def _put_capped(items: dict[str, str], key: str, value: str, limit: int, field_name: str) -> None:
+    """Set an entry; a new key past `limit` evicts the oldest entry (insertion order)."""
+    is_new = key not in items
+    items[key] = value
+    if is_new and len(items) > limit:
+        del items[next(iter(items))]
+        log.warning("%s is full, dropping the oldest entry", field_name)
+
+
 def put_link_state(states: dict[str, str], key: str, value: str) -> None:
-    """Set a link state; a new key past MAX_LINKS evicts the oldest entry (insertion order)."""
-    is_new = key not in states
-    states[key] = value
-    if is_new and len(states) > MAX_LINKS:
-        del states[next(iter(states))]
-        log.warning("link_state is full, dropping the oldest entry")
+    _put_capped(states, key, value, MAX_LINKS, "link_state")
+
+
+def put_override(overrides: dict[str, str], campaign_id: str, slug: str) -> None:
+    """Pin a campaign's channel. The oldest pin goes first, also after a restart: the file is
+    sorted by campaign id, and Kick's ids (ULIDs) sort by age."""
+    _put_capped(overrides, campaign_id, slug, MAX_LISTED, "channel_overrides")
 
 
 def _clean_reward(item) -> str | None:
@@ -183,13 +193,12 @@ class Settings:
     @staticmethod
     def _clean_links(raw) -> dict[str, str]:
         items: dict[str, str] = {}
-        raw = raw if isinstance(raw, dict) else {}
         valid = 0
-        for key, value in raw.items():
+        for key, value in raw.items() if isinstance(raw, dict) else []:
             if isinstance(key, str) and 0 < len(key) <= 100 and value in LINK_STATES:
                 put_link_state(items, key, value)
                 valid += 1
-        if valid < len(raw):
+        if raw and valid < (len(raw) if isinstance(raw, dict) else 1):
             log.warning("Ignoring invalid link_state entries in settings.json")
         return items
 
@@ -204,7 +213,7 @@ class Settings:
             raw and len(items) < (len(raw) if isinstance(raw, dict) else 1)
         ):
             log.warning("Ignoring invalid channel_overrides entries in settings.json")
-        return dict(list(items.items())[:MAX_LISTED])
+        return dict(list(items.items())[-MAX_LISTED:])  # the newest, as put_override keeps
 
     @staticmethod
     def _clean_names(raw, name: str, clean, limit: int = MAX_LISTED) -> list[str]:

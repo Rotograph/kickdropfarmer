@@ -574,8 +574,57 @@ def test_embed_drops_unsafe_urls():
 
 def test_embed_accepts_an_uppercase_https_scheme():
     # Like the dashboard's safeUrl(): the scheme is case-insensitive.
-    good = "HTTPS://cdn.example/x.png"
+    good = "HTTPS://Images.Kick.com/x.png"
     assert build_embed("watching", "x", image=good)["image"] == {"url": good}
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://ext.cdn.kick.com/drops/reward-image/01KQ8PJRYMCV37T6R06PNMKCH0.png",
+        "https://files.kick.com/images/user/1/profile_image/conversion/a-medium.webp",
+        "https://images.kick.com/video_thumbnails/IUNVIedvenl6/BJUmw2Kfn68w/720.webp",
+        "https://kick.com/img/x.png",
+        "https://images.kick.com/a%20b/@2x.png",
+        "  https://images.kick.com/x.png\n",
+        pytest.param("https://images.kick.com/".ljust(2048, "x"), id="2048 characters"),
+    ],
+)
+def test_embed_images_from_kick_are_kept(url):
+    embed = build_embed("watching", "x", thumbnail=url, image=url)
+    assert embed["thumbnail"] == embed["image"] == {"url": url.strip()}
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://evil.example/x.png",
+        "https://kick.com.evil.example/x.png",
+        "https://notkick.com/x.png",
+        "https://evil.example/images.kick.com/x.png",
+        "https://user:@images.kick.com/x.png",
+        "https://images.kick.com:@evil.example/x.png",
+        "https://images.kick.com\\@evil.example/x.png",
+        "https://images.kick.com:8443/x.png",
+        "https://images.kick.com/x.png?user=1",
+        "https://images.kick.com/x.png#top",
+        "https://images.kick.com/a\\b.png",
+        "https://images.kick.com/a b.png",
+        "https://images.kick.com/a\nb.png",
+        "https://images.kick.com/a\x00b.png",
+        "https://images.kick.com/caf\u00e9.png",
+        "https://images.\u212aick.com/x.png",  # the Kelvin sign matches k when case is ignored
+        "https://images.kick.com",
+        pytest.param("https://images.kick.com/".ljust(2049, "x"), id="2049 characters"),
+        "http://images.kick.com/x.png",
+        None,
+    ],
+)
+def test_embed_images_from_anywhere_else_are_left_out(url):
+    # Kick's JSON chooses these, and Discord shows them under the owner's own webhook.
+    embed = build_embed("watching", "x", url="https://kick.com/a", thumbnail=url, image=url)
+    assert not {"thumbnail", "image"} & embed.keys()
+    assert embed["description"] == "x" and embed["url"] == "https://kick.com/a"
 
 
 def test_every_event_has_title_and_colour():

@@ -30,6 +30,11 @@ def _segment(value: Any) -> str:
     return "" if text in (".", "..") else text
 
 
+def _id(value: Any) -> str:
+    """An id as text; "" for zero (an unset id) and for anything but text or a whole number."""
+    return _segment(_int(value) or _str(value))
+
+
 def _http_url(value: Any) -> str:
     # Accepts what the dashboard's safeUrl() would link to.
     url = _str(value).strip()
@@ -56,7 +61,7 @@ def _time(value: Any, far: datetime | None = None) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(value)
     except ValueError:
         return None
     dt = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
@@ -76,7 +81,7 @@ def _int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-@dataclass
+@dataclass(slots=True)
 class Reward:
     id: str
     name: str
@@ -94,7 +99,7 @@ class Reward:
         return self.progress >= 1
 
 
-@dataclass
+@dataclass(slots=True)
 class Campaign:
     id: str
     name: str
@@ -116,7 +121,7 @@ class Campaign:
         return self.status == "active" and any(not r.claimed for r in self.rewards)
 
 
-@dataclass
+@dataclass(slots=True)
 class ChannelInfo:
     slug: str
     channel_id: int
@@ -131,18 +136,18 @@ class ChannelInfo:
 def parse_campaigns(payload: Any) -> list[Campaign]:
     campaigns = []
     for raw in _list(_dict(payload).get("data")):
-        if not isinstance(raw, dict) or not raw.get("id"):
+        if not isinstance(raw, dict) or not (cid := _id(raw.get("id"))):
             continue
         category = _dict(raw.get("category"))
         rewards = [
             Reward(
-                id=str(r["id"]),
+                id=rid,
                 name=str(r.get("name") or "Reward"),
                 image_url=_absolute_url(str(r.get("image_url") or "")),
                 required_units=_units(r.get("required_units")) or 0,
             )
             for r in _list(raw.get("rewards"))
-            if isinstance(r, dict) and r.get("id")
+            if isinstance(r, dict) and (rid := _id(r.get("id")))
         ]
         channels = [
             slug
@@ -153,10 +158,9 @@ def parse_campaigns(payload: Any) -> list[Campaign]:
         if starts_at == DATE_CAP:
             continue  # a placeholder start: the campaign never starts, so it is not listed
         organization = _dict(raw.get("organization"))
-        org_id = _int(organization.get("id"))
         campaigns.append(
             Campaign(
-                id=str(raw["id"]),
+                id=cid,
                 name=str(raw.get("name") or "Unknown campaign"),
                 status=str(raw.get("status") or "unknown"),
                 starts_at=starts_at,
@@ -168,9 +172,7 @@ def parse_campaigns(payload: Any) -> list[Campaign]:
                 channels=channels,
                 link_url=_http_url(raw.get("connect_url")),
                 organization=_str(organization.get("name")).strip(),
-                organization_id=str(org_id)
-                if org_id is not None
-                else _segment(_str(organization.get("id"))),
+                organization_id=_id(organization.get("id")),
             )
         )
     return campaigns
@@ -179,15 +181,17 @@ def parse_campaigns(payload: Any) -> list[Campaign]:
 def apply_progress(campaigns: list[Campaign], payload: Any) -> None:
     by_id = {c.id: c for c in campaigns}
     for raw in _list(_dict(payload).get("data")):
-        campaign = by_id.get(str(_dict(raw).get("id")))
+        raw = _dict(raw)
+        campaign = by_id.get(_id(raw.get("id")))
         if campaign is None:
             continue
         rewards = {r.id: r for r in campaign.rewards}
         for item in _list(raw.get("rewards")):
-            reward = rewards.get(str(_dict(item).get("id")))
+            item = _dict(item)
+            reward = rewards.get(_id(item.get("id")))
             if reward is None:
                 continue
-            progress = item.get("progress")
+            progress: Any = item.get("progress")
             # Compared before float(): a huge int would overflow the conversion.
             if _int(progress) is not None or (
                 isinstance(progress, float) and math.isfinite(progress)
@@ -200,11 +204,14 @@ def apply_progress(campaigns: list[Campaign], payload: Any) -> None:
 def parse_channel(slug: str, payload: Any) -> ChannelInfo:
     data = _dict(payload)
     live = _dict(data.get("livestream"))
+    channel_id = _int(data.get("id")) or 0
+    livestream_id = _int(live.get("id"))
     return ChannelInfo(
         slug=slug,
-        channel_id=_int(data.get("id")) or 0,
-        livestream_id=_int(live.get("id")),
-        is_live=live.get("is_live") is True,
+        channel_id=channel_id,
+        livestream_id=livestream_id,
+        # ViewerWatch refuses a channel without both ids, and that error would end the miner.
+        is_live=live.get("is_live") is True and channel_id > 0 and bool(livestream_id),
         category_ids=[i for c in _list(live.get("categories")) if (i := _int(_dict(c).get("id")))],
         name=_str(_dict(data.get("user")).get("username")),
         title=_str(live.get("session_title")),
@@ -232,7 +239,7 @@ def parse_points(payload: Any) -> int | None:
     return points if _int(points) is not None and points >= 0 else None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LiveChannel:
     slug: str
     viewers: int | None
@@ -268,20 +275,32 @@ def parse_livestreams(payload: Any) -> list[LiveChannel]:
     return found
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Challenge:
     id: str
     name: str
     status: str  # "claimable", "in_progress" or "claimed"
     recurrence: str  # "daily" or "one_off"
-    ends_at: str = ""  # active_period.ends_at as sent; tells one daily period from the next
+    # The period end as sent (see _period_end); tells one daily period from the next. Kick's web
+    # JS: a seasonal crate's active_period spans the whole event and its window is
+    # today's period, so the window must win or the crate opens once per event.
+    ends_at: str = ""
     # condition.threshold and .progress: watch minutes. Kick's web JS shows an in_progress challenge as Math.max(0, threshold - progress) minutes.
     threshold: int | None = None
     progress: int | None = None
+    featured: bool = False  # Kick's focused crate (the seasonal one beside the avatar)
+    description: str = ""
+    seasonal: bool = False  # has an active_period: an event crate, not the plain daily reward
+    period_end: datetime | None = field(init=False, repr=False, compare=False)  # ends_at, parsed
+
+    def __post_init__(self):
+        object.__setattr__(self, "period_end", _time(self.ends_at))
 
     @property
-    def period_end(self) -> datetime | None:
-        return _time(self.ends_at)
+    def always_counts(self) -> bool:
+        """A watch case without proof: the daily reward and Kick's featured (seasonal) crate,
+        which Kick's UI shows as minutes to watch."""
+        return self.recurrence == "daily" or self.featured
 
 
 def _minutes(value: Any) -> int | None:
@@ -289,42 +308,51 @@ def _minutes(value: Any) -> int | None:
     return number if number is not None and number >= 0 else None
 
 
+def _period_end(window: Any, event: dict) -> str:
+    """The window's end when it parses. A window with values but no readable end still marks a
+    daily period, so "" (the miner keys the UTC day), never the whole event; without a window
+    (absent, not an object or only nulls) the event's end when it parses."""
+    if isinstance(window, dict) and any(v is not None for v in window.values()):
+        end = _str(window.get("ends_at"))
+        return end if _time(end) else ""
+    end = _str(event.get("ends_at"))
+    return end if _time(end) else ""
+
+
 _cases_shape_warned = False  # once per process: the list is read after every refresh
-_case_condition_logged = False  # once per process
 
 
 def parse_challenges(payload: Any) -> list[Challenge]:
     """`web.kick.com/api/v1/gamification/challenges`: `data[]` with id, name, status, recurrence,
-    active_period.ends_at and condition.threshold/progress (field names from Kick's web JS)."""
-    global _cases_shape_warned, _case_condition_logged  # noqa: PLW0603
+    window and active_period (see _period_end), condition.threshold/progress, featured and
+    description (field names from Kick's web JS)."""
+    global _cases_shape_warned  # noqa: PLW0603
     found = []
     data = _dict(payload).get("data")
     items = _list(data)
     for item in items:
         item = _dict(item)
-        cid = _int(item.get("id"))
-        cid = str(cid) if cid is not None else _segment(_str(item.get("id")))
+        cid = _id(item.get("id"))
         if cid:
             condition = _dict(item.get("condition"))
-            threshold, progress = condition.get("threshold"), condition.get("progress")
-            extra = [n for n in _field_names(condition) if n not in ("threshold", "progress")]
-            if extra and not _case_condition_logged:
-                # key names only, never values: Kick's JS reads no condition type, so this shows
-                # whether a case says what it counts
-                _case_condition_logged = True
-                log.info("Case condition fields: %s", extra)
+            threshold, progress = _minutes(condition.get("threshold")), condition.get("progress")
             # Kick's JS computes threshold - progress, so a missing or null progress is 0.
-            if progress is None and _minutes(threshold) is not None:
+            if progress is None and threshold is not None:
                 progress = 0
+            event = _dict(item.get("active_period"))
             found.append(
                 Challenge(
                     cid,
                     _str(item.get("name")),
                     _str(item.get("status")),
                     _str(item.get("recurrence")),
-                    _str(_dict(item.get("active_period")).get("ends_at")),
-                    _minutes(threshold),
+                    _period_end(item.get("window"), event),
+                    threshold,
                     _minutes(progress),
+                    item.get("featured") is True,
+                    _str(item.get("description")),
+                    # Kick's JS: no active_period start or end is the plain daily reward.
+                    bool(_str(event.get("starts_at")) or _str(event.get("ends_at"))),
                 )
             )
     unknown = (items and not found) or (data is not None and not isinstance(data, list))
@@ -334,7 +362,7 @@ def parse_challenges(payload: Any) -> list[Challenge]:
     return found
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CaseReward:
     rarity: str = ""
     image: str = ""  # https URL of the card picture, "" when missing or unsafe
@@ -382,7 +410,6 @@ def parse_challenge_reward(payload: Any) -> CaseReward | None:
     if not isinstance(winner, dict) and not isinstance(data.get("reveal_type"), str):
         return None
     winner = _dict(winner)
-    roulette = [_dict(item) for item in _list(data.get("roulette"))]
     if not _case_fields_logged:
         # key names only, never values
         _case_fields_logged = True
@@ -390,7 +417,7 @@ def parse_challenge_reward(payload: Any) -> CaseReward | None:
             "Case reply fields: data%s; winner%s; roulette item%s",
             _field_names(data),
             _field_names(winner),
-            sorted({n for item in roulette for n in _field_names(item)})[:30],
+            sorted({n for i in _list(data.get("roulette")) for n in _field_names(i)})[:30],
         )
     watch_time = _dict(winner.get("watch_time")).get("watch_time_minutes")
     return CaseReward(

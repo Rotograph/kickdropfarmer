@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import os
 import re
 import shutil
 import signal
 import socket
-import subprocess
 import tempfile
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
@@ -19,11 +18,15 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 from src.auth.session import (
+    CDPConnection,
     SessionError,
-    cdp_command,
     chromium_refuses,
+    cookie_expiry,
     is_kick_domain,
+    keep_expiry,
+    kick_cookies,
     session_token,
+    valid_token,
 )
 from src.config import BROWSER_DIR, DATA_DIR, LOG_DIR
 
@@ -141,6 +144,18 @@ class BrowserIsolation:
         }
 
 
+def clear_stale_lock(profile_fd: int) -> None:
+    """Chromium refuses a profile whose lock names another host, which is what a replaced
+    container leaves behind after a hard stop. The lock stays while its owner may be alive."""
+    with suppress(OSError):  # no lock, or no link: no Chromium made it
+        host, _, pid = os.readlink("SingletonLock", dir_fd=profile_fd).rpartition("-")
+        if host == socket.gethostname() and pid.isdecimal() and os.path.exists(f"/proc/{pid}"):
+            return
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        with suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=profile_fd)  # removes a link, never what it points to
+
+
 def prepare_profile(isolation: BrowserIsolation, profile: Path) -> None:
     isolation.protect(DATA_DIR, LOG_DIR)
     # Only the last two path components are checked for links; profile.parent's
@@ -153,9 +168,7 @@ def prepare_profile(isolation: BrowserIsolation, profile: Path) -> None:
         isolation.own(profile)
         fd = os.open(profile, NOFOLLOW_DIR)
         try:
-            with suppress(FileExistsError):
-                os.mkdir("tmp", 0o700, dir_fd=fd)
-            isolation.own("tmp", dir_fd=fd)
+            clear_stale_lock(fd)
         finally:
             os.close(fd)
     except OSError:
@@ -163,12 +176,13 @@ def prepare_profile(isolation: BrowserIsolation, profile: Path) -> None:
 
 
 class ContainerDesktop:
-    """Own Xvfb, its window manager and a loopback-only VNC listener."""
+    """Own Xvfb and, unless vnc is False, its window manager and a loopback-only VNC listener."""
 
-    def __init__(self):
+    def __init__(self, *, vnc: bool = True, screen: str = "1280x800x24"):
+        self.vnc, self.screen = vnc, screen
         self.processes: list[asyncio.subprocess.Process] = []
         self.environment: dict[str, str] = {}
-        self.port = loopback_port()
+        self.port = loopback_port() if vnc else 0
         self.root: Path | None = None
         self._cleanup: asyncio.Task[None] | None = None
         self.isolation: BrowserIsolation | None = None
@@ -187,10 +201,9 @@ class ContainerDesktop:
         self.processes.append(process)
         return process
 
-    async def __aenter__(self):  # noqa: C901, PLR0915
-        if os.name != "posix" or any(
-            not shutil.which(name) for name in ("Xvfb", "openbox", "x11vnc", "xdotool")
-        ):
+    async def __aenter__(self):
+        programs = ("Xvfb", "openbox", "x11vnc", "xdotool") if self.vnc else ("Xvfb",)
+        if os.name != "posix" or any(not shutil.which(name) for name in programs):
             raise SessionError("BROWSER_UNAVAILABLE")
         self.isolation = BrowserIsolation()
         self.isolation.protect(DATA_DIR, LOG_DIR)
@@ -202,71 +215,81 @@ class ContainerDesktop:
             **{name: str(self.root) for name in ("TMPDIR", "TMP", "TEMP")},
         }
         try:
-            # Xvfb picks an unused display; no fixed display lock survives a restart.
-            read_fd, write_fd = os.pipe()
-            try:
-                xvfb = await self.launch(
-                    "Xvfb",
-                    "-displayfd",
-                    str(write_fd),
-                    "-screen",
-                    "0",
-                    "1280x800x24",
-                    "-nolisten",
-                    "tcp",
-                    pass_fds=(write_fd,),
-                )
-                os.close(write_fd)
-                write_fd = -1
-                os.set_blocking(read_fd, False)
-                async with asyncio.timeout(15):
-                    display = b""
-                    while b"\n" not in display:
-                        if xvfb.returncode is not None:
-                            raise SessionError("BROWSER_START")
-                        with suppress(BlockingIOError):
-                            display += os.read(read_fd, 32)
-                        await asyncio.sleep(0.05)
-                if not display.strip().isdigit():
-                    raise SessionError("BROWSER_START")
-                self.environment["DISPLAY"] = ":" + display.strip().decode("ascii")
-            finally:
-                os.close(read_fd)
-                if write_fd != -1:
-                    os.close(write_fd)
-            await self.launch("openbox")
-            vnc = await self.launch(
-                "x11vnc",
-                "-display",
-                self.environment["DISPLAY"],
-                "-localhost",
-                "-rfbport",
-                str(self.port),
-                "-forever",
-                "-shared",
-                "-nopw",
-                "-quiet",
-            )
-            async with asyncio.timeout(15):
-                while True:
-                    if vnc.returncode is not None:
-                        raise SessionError("BROWSER_START")
-                    try:
-                        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
-                        try:
-                            greeting = await asyncio.wait_for(reader.readexactly(12), 2)
-                        finally:
-                            writer.close()
-                            await writer.wait_closed()
-                        if greeting != b"RFB 003.008\n":
-                            raise SessionError("BROWSER_START")
-                        break
-                    except OSError:
-                        await asyncio.sleep(0.1)
+            await self._start_display()
+            if self.vnc:
+                await self.launch("openbox")
+                await self._start_vnc()
             return self
         except BaseException:
             await self.close()
             raise
+
+    async def _start_display(self) -> None:
+        # Xvfb picks an unused display; no fixed display lock survives a restart.
+        read_fd, write_fd = os.pipe()
+        try:
+            xvfb = await self.launch(
+                "Xvfb",
+                "-displayfd",
+                str(write_fd),
+                "-screen",
+                "0",
+                self.screen,
+                "-nolisten",
+                "tcp",
+                pass_fds=(write_fd,),
+            )
+            os.close(write_fd)
+            write_fd = -1
+            os.set_blocking(read_fd, False)
+            async with asyncio.timeout(15):
+                display = b""
+                while b"\n" not in display:
+                    if xvfb.returncode is not None:
+                        raise SessionError("BROWSER_START")
+                    with suppress(BlockingIOError):
+                        chunk = os.read(read_fd, 32)
+                        if not chunk:  # Xvfb closed the pipe without naming a display
+                            raise SessionError("BROWSER_START")
+                        display += chunk
+                    await asyncio.sleep(0.05)
+            if not display.strip().isdigit():
+                raise SessionError("BROWSER_START")
+            self.environment["DISPLAY"] = ":" + display.strip().decode("ascii")
+        finally:
+            os.close(read_fd)
+            if write_fd != -1:
+                os.close(write_fd)
+
+    async def _start_vnc(self) -> None:
+        vnc = await self.launch(
+            "x11vnc",
+            "-display",
+            self.environment["DISPLAY"],
+            "-localhost",
+            "-rfbport",
+            str(self.port),
+            "-forever",
+            "-shared",
+            "-nopw",
+            "-quiet",
+        )
+        async with asyncio.timeout(15):
+            while True:
+                if vnc.returncode is not None:
+                    raise SessionError("BROWSER_START")
+                try:
+                    reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+                    try:
+                        greeting = await asyncio.wait_for(reader.readexactly(12), 2)
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+                    if greeting != b"RFB 003.008\n":
+                        raise SessionError("BROWSER_START")
+                    break
+                except OSError:
+                    await asyncio.sleep(0.1)
 
     async def __aexit__(self, *_args):
         await self.close()
@@ -277,17 +300,16 @@ class ContainerDesktop:
         await finish_cleanup(self._cleanup)
 
     async def _close(self) -> None:
-        failures = []
-        for process in reversed(self.processes):
-            try:
-                await stop_process(process)
-            except Exception as error:
-                failures.append(error)
+        # Together: a process that ignores SIGTERM takes up to 7 s.
+        results = await asyncio.gather(
+            *(stop_process(process) for process in reversed(self.processes)),
+            return_exceptions=True,
+        )
         self.processes.clear()
         if self.root is not None:
             await asyncio.to_thread(shutil.rmtree, self.root)
             self.root = None
-        if failures:
+        if any(isinstance(result, BaseException) for result in results):
             raise SessionError("BROWSER_STOP")
 
 
@@ -306,24 +328,28 @@ PRIVACY_ARGS = (
 _user_agents: dict[str, str | None] = {}  # executable -> user agent, read once per process
 
 
-def headless_user_agent(executable: str, environment: dict, options: dict) -> str | None:
+async def headless_user_agent(executable: str, environment: dict, options: dict) -> str | None:
     """A normal Chrome user agent for the installed version: headless Chromium otherwise says
     HeadlessChrome to kick.com. None when the version cannot be read."""
     if executable not in _user_agents:
+        process = None
         try:
-            out = subprocess.run(
-                [executable, "--version"],
+            process = await asyncio.create_subprocess_exec(
+                executable,
+                "--version",
                 env=environment,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=10,
-                check=False,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
                 **options,
-            ).stdout
-        except (OSError, ValueError, subprocess.SubprocessError):  # run() kills it on a timeout
+            )
+            output, _ = await asyncio.wait_for(process.communicate(), 10)
+        except (OSError, ValueError):  # a TimeoutError is an OSError
             return None  # not cached: the next launch asks again
-        match = re.search(r"Chrom(?:e|ium)\D*(\d+)\.\d+\.\d+", out or "")
+        finally:
+            if process is not None and process.returncode is None:  # timed out or cancelled
+                await finish_stop(process)
+        match = re.search(r"Chrom(?:e|ium)\D*(\d+)\.\d+\.\d+", output.decode("utf-8", "replace"))
         _user_agents[executable] = (
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
             f"Chrome/{match[1]}.0.0.0 Safari/537.36"
@@ -350,11 +376,14 @@ class ProfileChromium:
         self.executable = shutil.which("chromium") or shutil.which("chromium-browser")
         self.process: asyncio.subprocess.Process | None = None
         self.address = ""
+        self.cdp = CDPConnection("", self.require_owner)  # launch() gives it the address
+        self.tmp: Path | None = None
         self._cleanup: asyncio.Task[None] | None = None
         self.isolation: BrowserIsolation | None = None
 
     async def launch(self) -> None:
         assert self.executable is not None
+        sized = any(arg.startswith("--window-size=") for arg in self.extra_args)
         args = [
             self.executable,
             f"--user-data-dir={self.profile}",
@@ -364,7 +393,7 @@ class ProfileChromium:
             "--disable-sync",
             "--disable-dev-shm-usage",
             "--disable-gpu",  # Xvfb has no GPU; noVNC showed a black window
-            "--window-size=1200,760",
+            *(() if sized else ("--window-size=1200,760",)),
             *PRIVACY_ARGS,
             *self.extra_args,
         ]
@@ -374,24 +403,26 @@ class ProfileChromium:
             **self.environment,
             "XDG_CONFIG_HOME": str(self.profile / "config"),
             "XDG_CACHE_HOME": str(self.profile / "cache"),
-            **{name: str(self.profile / "tmp") for name in ("TMPDIR", "TMP", "TEMP")},
         }
+        if self.tmp is not None:
+            environment |= {name: str(self.tmp) for name in ("TMPDIR", "TMP", "TEMP")}
         options = self.isolation.options if self.isolation else {}
         if self.capture:
             port = loopback_port()
-            self.address = f"http://127.0.0.1:{port}"
+            self.address = self.cdp.address = f"http://127.0.0.1:{port}"
             args.extend(
                 [
                     "--headless=new",
+                    "--mute-audio",
+                    "--disable-extensions",
+                    "--disk-cache-size=33554432",  # 32 MiB
                     "--remote-debugging-address=127.0.0.1",
                     f"--remote-debugging-port={port}",
                     "--disable-blink-features=AutomationControlled",  # else navigator.webdriver
                 ]
             )
             try:
-                agent = await asyncio.to_thread(
-                    headless_user_agent, self.executable, environment, options
-                )
+                agent = await headless_user_agent(self.executable, environment, options)
             except Exception:  # the user agent is cosmetic: never fail the launch on it
                 agent = None
             if agent:
@@ -418,6 +449,7 @@ class ProfileChromium:
         self.isolation = BrowserIsolation()
         try:
             prepare_profile(self.isolation, self.profile)
+            self.tmp = self.isolation.directory("kdm-tmp-")
             await self.launch()
             return self
         except BaseException:
@@ -446,17 +478,14 @@ class ProfileChromium:
             async with asyncio.timeout(20):
                 while self.process is not None and self.process.returncode is None:
                     try:
-                        info = await cdp_command(
-                            self.address, "SystemInfo.getProcessInfo", timeout=2
-                        )
+                        # Any command will do: require_owner() judges the new connection first.
+                        await self.cdp.command("Browser.getVersion", timeout=2)
+                        return
                     except SessionError as error:
                         # A foreign browser on our port is fatal; a starting one is retried.
                         if error.code == "BROWSER_OWNER":
                             raise
                         await asyncio.sleep(0.1)
-                        continue
-                    self.require_owner(info)
-                    return
         except TimeoutError:
             raise SessionError("BROWSER_START") from None
         raise SessionError("BROWSER_START")
@@ -499,20 +528,17 @@ class ProfileChromium:
                 await finish_stop(process)
 
     async def cookies(self) -> list[dict]:
-        self.require_owner(await cdp_command(self.address, "SystemInfo.getProcessInfo"))
-        cookies = (await cdp_command(self.address, "Storage.getCookies")).get("cookies")
+        cookies = (await self.cdp.command("Storage.getCookies")).get("cookies")
         if not isinstance(cookies, list):
             raise SessionError("BROWSER_PROTOCOL")
         return [cookie for cookie in cookies if isinstance(cookie, dict)]
 
     async def set_cookies(self, cookies: list[dict]) -> None:
         """Set (or, with a past expiry, delete) these cookies; the profile's others stay."""
-        self.require_owner(await cdp_command(self.address, "SystemInfo.getProcessInfo"))
-        await cdp_command(self.address, "Storage.setCookies", {"cookies": cookies})
+        await self.cdp.command("Storage.setCookies", {"cookies": cookies})
 
     async def open(self, url: str) -> None:
-        self.require_owner(await cdp_command(self.address, "SystemInfo.getProcessInfo"))
-        await cdp_command(self.address, "Target.createTarget", {"url": url})
+        await self.cdp.command("Target.createTarget", {"url": url})
 
     async def close(self) -> None:
         if self._cleanup is None:
@@ -520,13 +546,19 @@ class ProfileChromium:
         await finish_cleanup(self._cleanup)
 
     async def _close(self) -> None:
-        if self.process is not None:
-            await stop_process(self.process)
-            self.process = None
+        try:
+            if self.process is not None:
+                await stop_process(self.process)
+                self.process = None
+        finally:
+            await self.cdp.close()
+            if self.tmp is not None:  # a leftover here must not fail a login that worked
+                await asyncio.to_thread(shutil.rmtree, self.tmp, ignore_errors=True)
 
 
 class LoginFlow:
-    """One shared login attempt on the container desktop."""
+    """One shared login attempt on the container desktop. While can_start() is false, a
+    requested login waits for the next request_login() or retry() without starting a browser."""
 
     def __init__(
         self,
@@ -536,10 +568,11 @@ class LoginFlow:
         desktop_factory: Callable = ContainerDesktop,
         browser_factory: Callable = ProfileChromium,
         profile: Path = BROWSER_DIR / "profile",
+        can_start: Callable[[], bool] | None = None,
     ):
         self.on_cookies, self.on_change = on_cookies, on_change
         self.desktop_factory, self.browser_factory = desktop_factory, browser_factory
-        self.profile = profile
+        self.profile, self.can_start = profile, can_start
         self.state, self.attempt = "idle", 0
         self.error: str | None = None
         self.desktop: ContainerDesktop | None = None
@@ -558,6 +591,8 @@ class LoginFlow:
 
     def request_login(self) -> None:
         self._needed = True
+        if self.can_start is not None and not self.can_start():
+            return
         if not self._stopped and self._task is None and self.state == "idle":
             self.attempt += 1
             self.change("starting")
@@ -578,16 +613,18 @@ class LoginFlow:
                     if await asyncio.wait_for(browser.process.wait(), 900) != 0:
                         raise SessionError("BROWSER_START")
                     self.change("verifying")
-                self.browser = None
-                async with self.browser_factory(
-                    desktop.environment, self.profile, "about:blank", capture=True
-                ) as browser:
-                    cookies = await browser.cookies()
-                if session_token(cookies) is None:
-                    raise SessionError("LOGIN_MISSING")
-                if attempt == self.attempt and not self._stopped:
-                    await self.on_cookies(cookies)
-                    self._needed = False
+                self.browser = self.desktop = None
+            # Headless needs no display: the desktop is gone before a second Chromium starts, so
+            # the two never add up in the container's memory.
+            async with self.browser_factory(
+                BrowserIsolation.environment(), self.profile, "about:blank", capture=True
+            ) as browser:
+                cookies = kick_cookies(await browser.cookies())
+            if not valid_token(session_token(cookies)):
+                raise SessionError("LOGIN_MISSING")
+            if attempt == self.attempt and not self._stopped:
+                await self.on_cookies(cookies)
+                self._needed = False
         except asyncio.CancelledError:
             pass
         except SessionError as failure:
@@ -654,14 +691,13 @@ def seed_cookies(seed: list[dict]) -> list[dict]:  # noqa: C901
             "domain": domain,
             "path": cookie["path"] if isinstance(cookie.get("path"), str) else "/",
         }
-        expires = cookie.get("expires")
-        if (
-            isinstance(expires, int | float)
-            and not isinstance(expires, bool)
-            and math.isfinite(expires)
-            and expires > 0
-        ):
+        # Chromium deletes a cookie that is set with a past expiry. Kick may still take an expired
+        # token, so that one goes in without its date (keep_expiry restores it).
+        expires = cookie_expiry(cookie)
+        if expires is not None and expires > time.time():
             item["expires"] = expires
+        elif expires is not None and name != "session_token":
+            continue
         for key in ("secure", "httpOnly"):
             if isinstance(cookie.get(key), bool):
                 item[key] = cookie[key]
@@ -723,10 +759,11 @@ async def renew_cookies(
     # The caller must stop any browser watch first: Chromium locks the profile.
     # seed: the stored session, loaded before kick.com opens so a pasted token is renewed too.
     isolation = BrowserIsolation()
+    stored = [cookie for cookie in seed or [] if isinstance(cookie, dict)]
     async with browser_factory(
         isolation.environment(), profile, "about:blank", capture=True
     ) as browser:
-        cookies = seed_cookies(seed or [])
+        cookies = seed_cookies(stored)
         if session_token(cookies):  # without a session there is nothing to renew from
             stale = seed_plan(await browser.cookies(), cookies)
             if stale:  # its own call: a deletion and the new token never share a batch
@@ -741,11 +778,13 @@ async def renew_cookies(
                     log.warning(
                         "Could not seed the other kick.com cookies: %s", type(error).__name__
                     )
-        before = await browser.cookies()
+        before = kick_cookies(await browser.cookies())
         await browser.open("https://kick.com/")
         await asyncio.sleep(settle)  # let the page refresh its cookies
-        cookies = Renewed(await browser.cookies())
+        cookies = Renewed(kick_cookies(await browser.cookies()))
         cookies.before = before
-    if session_token(cookies) is None:
+    for read in (before, cookies):
+        keep_expiry(read, stored)
+    if not valid_token(session_token(cookies)):
         raise SessionError("LOGIN_MISSING")
     return cookies

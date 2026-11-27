@@ -8,10 +8,16 @@ import hashlib
 import hmac
 import importlib.metadata
 import json
+import logging
+import math
 import re
 import secrets
 import time
+import tomllib
 from collections import deque
+from collections.abc import Callable
+from contextlib import suppress
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -26,8 +32,20 @@ from src.config import write_json
 from src.web.origin import DashboardOrigin
 
 
-VERSION = importlib.metadata.version("kickdropfarmer")
-WEB_DIR = Path(__file__).resolve().parents[2] / "web"
+log = logging.getLogger(__name__)
+
+
+def read_version(pyproject: Path) -> str:
+    with suppress(OSError, ValueError, KeyError):  # a TOML error is a ValueError
+        return tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+    with suppress(importlib.metadata.PackageNotFoundError):
+        return importlib.metadata.version("kickdropfarmer")
+    return "0.0.0"
+
+
+ROOT = Path(__file__).resolve().parents[2]
+VERSION = read_version(ROOT / "pyproject.toml")
+WEB_DIR = ROOT / "web"
 # Dashboard assets are all same-origin (scripts, styles, Socket.IO, noVNC under /static);
 # campaign images come from Kick's CDN over https, noVNC cursors use data: URLs.
 CSP = (
@@ -62,6 +80,33 @@ AUTH_TEXT = {
 }
 
 
+@lru_cache(maxsize=1)
+def _hash_files(files: tuple[tuple[Path, int, int], ...]) -> str:
+    digest = hashlib.sha256()
+    for path, _, _ in files:  # the name marks where one file ends and the next begins
+        digest.update(path.name.encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()[:12]
+
+
+def asset_version() -> str:
+    """A short hash of the files under web/static, for the ?v= in their URLs. Browsers keep such a
+    URL for good, so the files are checked on each call: an edited one must get a new URL."""
+    files = [(p, p.stat()) for p in sorted((WEB_DIR / "static").rglob("*")) if p.is_file()]
+    return _hash_files(tuple((p, s.st_mtime_ns, s.st_size) for p, s in files)) if files else VERSION
+
+
+@lru_cache(maxsize=4)
+def _read_page(path: Path, version: str, _mtime_ns: int, _size: int) -> str:
+    return path.read_text(encoding="utf-8").replace("__APP_VERSION__", version)
+
+
+def web_page(name: str) -> str:
+    """A page from web/ with the asset version filled in; read from disk only after a change."""
+    path = WEB_DIR / name
+    stat = path.stat()
+    return _read_page(path, asset_version(), stat.st_mtime_ns, stat.st_size)
+
+
 class PasswordRequest(BaseModel):
     password: SecretStr
     remember: bool = False
@@ -79,8 +124,8 @@ class WebAuth:
     SESSION_SECONDS = 30 * 24 * 60 * 60
     MAX_SESSIONS = 128
 
-    def __init__(self, path: Path, public_base_url: str = ""):
-        self.origin = DashboardOrigin(public_base_url)
+    def __init__(self, path: Path, public_base_url: str = "", allowed_hosts: str = ""):
+        self.origin = DashboardOrigin(public_base_url, allowed_hosts)
         self.path = path
         self.password_hash = ""
         self.sessions: dict[str, float] = {}
@@ -221,6 +266,16 @@ class AuthMiddleware:
 
     def __init__(self, app: ASGIApp, auth: WebAuth):
         self.app, self.auth = app, auth
+        self.host_warned = -math.inf
+
+    def warn_host(self, host: str) -> None:
+        now = time.monotonic()
+        if now - self.host_warned >= 60:  # anyone can send these: never fill the log with them
+            self.host_warned = now
+            log.warning(
+                "Refused the host name %.100r; set PUBLIC_BASE_URL or ALLOWED_HOSTS to allow it",
+                host,
+            )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):  # noqa: C901, PLR0911
         if scope["type"] not in ("http", "websocket") or scope.get("kdm_auth_checked"):
@@ -265,6 +320,7 @@ class AuthMiddleware:
         origin = connection.headers.get("origin")
         unsafe_origin = origin is not None and origin != self.auth.origin.expected(connection)
         if path != "/healthz" and not self.auth.origin.host_allowed(connection):
+            self.warn_host(connection.headers.get("host", ""))
             return await self.reject(scope, receive, private_send, 400, "forbidden")
         forbidden = (mutation or socket) and (
             unsafe_origin
@@ -322,6 +378,7 @@ class AuthSocketServer(socketio.AsyncServer):
         self.expirations: dict[str, asyncio.TimerHandle] = {}
 
     def register(self, sid: str, scope: Scope) -> bool:
+        self.forget(sid)
         token = self.auth.token(scope)
         if not self.auth.allowed(token):
             return False
@@ -343,6 +400,7 @@ class AuthSocketServer(socketio.AsyncServer):
         if sid in self.tokens and self.auth.allowed(self.tokens[sid]):
             return True
         await self.disconnect(sid)
+        self.forget(sid)  # the disconnect event fires only for a sid Socket.IO still knows
         return False
 
     async def prune(self) -> None:
@@ -358,8 +416,8 @@ class AuthSocketServer(socketio.AsyncServer):
 
 
 class AuthAPI:
-    def __init__(self, auth: WebAuth, sio: AuthSocketServer):
-        self.auth, self.sio = auth, sio
+    def __init__(self, auth: WebAuth, sio: AuthSocketServer, on_password: Callable[[], None]):
+        self.auth, self.sio, self.on_password = auth, sio, on_password
         self.router = APIRouter()
         self.router.add_api_route("/login", self.page, methods=["GET"])
         self.router.add_api_route("/healthz", self.health, methods=["GET"])
@@ -374,8 +432,7 @@ class AuthAPI:
     async def page(self, request: Request):
         if self.auth.allowed(self.auth.token(request.scope)):
             return RedirectResponse("/", status_code=303)
-        path = WEB_DIR / "login.html"
-        return HTMLResponse(path.read_text(encoding="utf-8").replace("__APP_VERSION__", VERSION))
+        return HTMLResponse(web_page("login.html"))
 
     async def status(self, request: Request):
         return {
@@ -420,6 +477,7 @@ class AuthAPI:
                 # Drop old connections even though the app is now public.
                 for sid in list(self.sio.tokens):
                     await self.sio.disconnect(sid)
+                    self.sio.forget(sid)
                 return self.auth.response(request)
             password = data.password.get_secret_value()
             if not 8 <= len(password) <= 1024:
@@ -432,4 +490,5 @@ class AuthAPI:
                 hashed, {self.auth.digest(token): time.time() + self.auth.SESSION_SECONDS}
             )
             await self.sio.prune()
+            self.on_password()
             return self.auth.response(request, token)

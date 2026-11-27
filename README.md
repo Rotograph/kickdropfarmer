@@ -63,9 +63,11 @@ When a campaign is passed over, its card says "Not mining: ..." with the reason:
 - Kick refused its claim
 - its live channels are on cooldown
 - a channel lookup failed
-- all its live channels are blocked
+- all its live channels are blocked, or every channel on its own list is
 - all its rewards are ignored
 - a channel you follow, or your pick, is live in another campaign
+
+A campaign "needs you" when something only you can fix holds it back: a finished reward waits for an account link (an ended campaign counts for 7 days after its end, our choice because Kick's grace period is not known), a missing link is the only thing keeping an open campaign from being mined (not when only ignored rewards are left), or Kick refused a claim on an open campaign. Switched-off campaigns and campaigns that have not started never count.
 
 ### Which channel it watches
 
@@ -112,7 +114,7 @@ Set the dashboard password before anyone else can reach the port. Without one, a
 
 Set `TZ` in `docker-compose.yml` to the time zone of the internet connection you sign in from (the default is `UTC`).
 
-The dashboard checks the Host header of every request, which protects against DNS rebinding. Without `PUBLIC_BASE_URL` it accepts only an IP address or `localhost`, and any other Host gets HTTP 400. To open it by hostname or behind a reverse proxy, set `PUBLIC_BASE_URL` in `docker-compose.yml` (for example `http://your-server:8080`; the file has a commented example). A reverse proxy must pass the original Host header on.
+The dashboard checks the Host header of every request, which protects against DNS rebinding. Without `PUBLIC_BASE_URL` it accepts IP addresses, `localhost`, single-label LAN hostnames and `.local`, `.internal`, `.home.arpa` or `.localhost` names over plain HTTP; any other Host gets HTTP 400. To open it by another plain-HTTP hostname, add it to `ALLOWED_HOSTS` (comma-separated). To open it behind an HTTPS reverse proxy, set `PUBLIC_BASE_URL` in `docker-compose.yml` (for example `https://kdm.example.com`; the file has a commented example). The dashboard then accepts that origin, IP addresses and LAN names. A reverse proxy must pass the original Host header on.
 
 ## First run and sign-in
 
@@ -154,7 +156,11 @@ If the code was wrong, used or expired, press the dashboard button again and ent
 
 ## The dashboard
 
-The dashboard has five pages. A link such as `#inventory` opens a page directly. The header shows one status pill (for example `Watching <channel>`), "Campaigns checked X ago", Start or Stop mining, and Pause.
+The dashboard has five pages. A link such as `#inventory` opens a page directly. The header shows one status pill (Checking campaigns, Earning, Will not finish in time, No progress, Claim pending, Campaign ended, Nothing to mine right now, Kick error, retrying, Paused until <time>, Stopped, Signed out, Reconnecting or Connection lost; it always matches the first sentence of the Main card), "Campaigns checked X ago" (in the warning colour "Campaigns not checked for X" after 15 minutes while mining), Start or Stop mining, and Pause. On phones it folds into two rows.
+
+When the page loses its connection to the miner, the card says Reconnecting, and after 5 seconds "Connection to the miner lost" with the time of the last message. Until new data arrives, Main and Inventory are grey, because what they show is old. The miner may still be running. A connection that dies without a signal, for example when the server loses its network, is noticed after up to 45 seconds. When you come back to the page, it asks the miner at once.
+
+A failed action shows in a bar at the bottom of the window until you close it or the same action succeeds. Confirmations such as "Blocked <channel>" show there for 5 seconds. "Switching to <channel>" stays until the miner has tried your pick.
 
 ### Main
 
@@ -162,31 +168,29 @@ The Main page shows what the miner is doing now.
 
 | Part | What it shows |
 |------|---------------|
-| Hero card | The next reward, its progress and the clock time it should be done. |
-| Health line | The last claim and the number of warnings and errors in the log. |
+| Main card | A first sentence that says whether the miner is earning and, if not, why (the card border has the same colour as the header pill). Then the reward, its progress, the clock time it should be done, and facts: the channel watched, the daily case with the other open cases under it, the last claim with the number of warnings and errors in the last hour of the log, and a rejected Discord webhook. While nothing is mined it also names the next campaign that starts. |
+| "2 campaigns need you" | Only when a campaign waits for something you have to do (see [Which campaign comes first](#which-campaign-comes-first)). The link opens Inventory with those campaigns. |
 | Channels panel | The live channels of the current campaign. |
 | Mining queue | The campaigns in the order the miner works through them. Watching marks the one being mined, Will not finish marks one whose next reward cannot finish, Ends soon one that is mined ahead of a higher campaign because of its end date, and At risk one that will not reach all its wanted rewards in time. |
 | Starting soon | Campaigns that start within 7 days. |
-| No-progress line | After 3 minutes without progress, the time left before the miner switches to the browser fallback or gives up on the channel. |
+| No-progress headline | After 3 minutes without progress, the card says No progress for N min and that the miner switches to the browser fallback or gives up on the channel after the stall window. |
 | Log | Recent log lines. |
 
-- A health line with the last claim and the number of warnings and errors in the log.
-- A Channels panel with the live channels of the current campaign and the marks Watching, Live, Offline, Not checked, Followed, Blocked and On cooldown. Watch on a row makes that channel your pick for the campaign, and Back to auto clears it.
-- The Mining queue, which lists the campaigns in the order the miner works through them.
-- Starting soon, with campaigns that start within 7 days.
-- The log, with level filters. Download log saves it as a text file. Long runs of characters that contain a digit are masked.
+Channel details and actions on the card holds the stream title, channel points, watch path and thumbnail. Block channel blocks the channel being watched, and Hide thumbnail hides the picture in this browser. Why N campaigns are skipped lists the campaigns the miner passed over. When the reward cannot be earned before the campaign ends, the card says "This drop will not finish in time", shows how many minutes are still reachable (hatched in the bar) and names another campaign that can still finish. When the miner is stuck, it says "No progress for N min" and, if it applies, "Will not finish: needs 6 h". The longest remaining reward decides, because Kick counts one watch time per campaign.
 
-Block channel blocks the channel being watched, and Hide thumbnail hides the picture in this browser.
+In the Channels panel each channel has its viewers, title and marks (Watching, Live, Offline, Not checked, Followed, Blocked, On cooldown). Watch on a row makes that channel your pick for the campaign, and Back to auto clears your pick. A chip shows who chose: Auto, Your pick, Switching (your new pick is saved and the miner has not moved yet), or Pick not used, with the reason: blocked, not on the campaign's channel list, on cooldown, offline, or not usable at the last check. Offline channels have no Watch button, and a channel the miner has not looked up yet shows Try. The panel is updated at every pick (about every 5 minutes) and shows its "as of" time.
+
+The log has level filters (All, Info, Warnings, Errors; remembered per browser). Download log saves the lines the dashboard holds as a text file, and Clear log empties the log for every viewer. Every run of 24 or more characters that contains a digit is masked; only an exact 26-character Kick id stays readable, and only in the dashboard log. Each new watch logs `Watching <channel> for <campaign>`, with "(followed)" or "(your pick)" when that is the reason.
 
 ### Inventory
 
-All campaigns as compact cards, with search, status filters (Active, Upcoming, Expired, Finished, Starred, Needs link, Can finish), a star per campaign and an Ignore button per reward. A Channel field on each card takes a channel name or kick.com link that the miner tries first for that campaign. Reload campaigns refreshes the list now. The Sponsor accounts panel links to each sponsor's account page.
+All campaigns as compact cards, with search, status filters (Active, Upcoming, Expired, Finished, Starred, Needs you, Can finish), a star per campaign and an Ignore button per reward. A Channel field on each card takes a channel name or kick.com link that the miner tries first for that campaign. Reload campaigns refreshes the list now. The Sponsor accounts panel links to each sponsor's account page.
 
 ![Inventory page with campaign cards, status filters and Ignore buttons per reward](docs/screenshots/inventory.png)
 
 ### History
 
-Every claimed drop, newest first, with game and date filters, totals per game and a CSV export. Drops claimed outside the miner appear once as "Claimed on Kick", dated with the day the miner first saw them.
+Every claimed drop, newest first, with game and date filters (and a Clear filters button), totals per game and a CSV export. Drops claimed outside the miner appear once, marked "First seen" in front of the date, which is the day the miner first saw them, not the day of the claim. An opened case shows as game "Case". Up to 600 px wide each drop takes two lines.
 
 ![History page with claimed drops, filters and totals per game](docs/screenshots/history.png)
 
@@ -222,7 +226,7 @@ Pause in the header stops mining for 10 minutes, 1 hour, 4 hours or until midnig
 
 ### Accounts linked to a sponsor
 
-Many campaigns pay out only once your Kick account is linked to the sponsor. When a claim fails for that reason, the campaign shows a "Link your account" button with the sponsor's page, and the miner retries the claim after each refresh.
+Many campaigns pay out only once your Kick account is linked to the sponsor. When a claim fails for that reason, the campaign shows a "Link your account" button with the sponsor's page, and the miner retries the claim with backoff from 5 minutes up to 1 hour (pressing Reload retries at once).
 
 Kick does not say whether an account is linked, so the miner infers a link state per sponsor from claim answers and shows it, read only, on the campaign cards on Inventory:
 
@@ -267,19 +271,20 @@ With Reward cases on, the miner opens every case Kick marks as claimable after e
 
 #### Watching for cases
 
-Besides opening cases, the miner watches for every open case that counts watch minutes, only for the minutes it still needs, and then goes back to idle watching. The Main health line lists them.
+Besides opening cases, the miner watches for every open case that counts watch minutes, only for the minutes it still needs, and then goes back to idle watching. The Main card lists them under Daily case (or Cases when no daily case needs time).
 
-- A daily case counts every day.
-- Kick's web code names no condition type, so a case that is not daily cannot be told from other kinds. It is listed, but counts only after its progress has risen while a viewer was running. A non-daily case never starts counting while nothing else is watched.
-- A case that stays flat for 45 minutes (`CASE_STALL`, 2700 s) while the daily fallback watches puts that channel on a 10-minute cooldown, and the fallback tries another channel. The 45 minutes are our guess: Kick's update steps for case progress are not measured. A daily case is never paused; a non-daily case that is flat for a second period stops counting until it rises again. During mining or a ranked idle watch a flat daily case only logs `<case> has not moved for 45 min on <channel>` once.
-- The log shows Kick's update steps: `<case> progress <old> -> <new> after <n> s` (the first two changes each UTC day at info level), plus `Cases: <name> <progress>/<threshold> min (<recurrence>), ...` once per UTC day and `Case condition fields:` once.
+- A daily case counts every day, and so does Kick's featured case (a seasonal crate such as the Christmas Reward Case).
+- Kick's web code names no condition type, so another case cannot be told from other kinds. It is listed, but counts only after its progress has risen while a viewer was running. Such a case never starts counting while nothing else is watched.
+- A seasonal crate opens once per daily window (Kick's `window`), not once per event.
+- A case that stays flat for 45 minutes (`CASE_STALL`, 2700 s) while the daily fallback watches puts that channel on a 10-minute cooldown, and the fallback tries another channel. The 45 minutes are our guess: Kick's update steps for case progress are not measured. A plain daily case is never paused; any other case, an event crate included, that is flat for a second period stops counting until it rises again or its next period starts. During mining or a ranked idle watch a flat daily or featured case only logs `<case> has not moved for 45 min on <channel>` once.
+- The log shows Kick's update steps: `<case> progress <old> -> <new> after <n> s` (the first two changes each UTC day at info level), plus `Cases: <name> <progress>/<threshold> min (<recurrence>), ...` once per UTC day, and `Case seen: <name> (<status>, <recurrence>[, featured][, event], until <period end>): <description>` for every case Kick lists, once per status and period.
 - With Idle watch off the daily fallback does not run, as before.
 
 ### Idle watch
 
 When there is nothing to mine, the miner keeps a viewer connection open on the first live channel of the ranked list under Followed channels in Settings (up to 50 channels), then of your other followed channels. Each refresh looks up at most 10 channels, the one being watched included: the top five ranked channels every time, then a window of 3 over the rest of the ranked list and a window of 2 over the unranked follows, each moving on at every refresh. Slots one side cannot fill go to the other, so with no ranked channels each refresh asks 10 new follows. With a running idle watch at rank i, only the channels above it are looked up. When Kick's follow list says a channel is offline, it is skipped without a lookup (only if the reply carries such a flag; not confirmed). This way watch time can still count toward the daily reward and the watch streak.
 
-Unranked follows are ordered by channel points: channels whose balance rose during a watch first (earning), then channels not read yet (unknown), then channels whose balance stayed flat after 15 minutes of watching (flat), each group by name. A flat channel is never excluded, and the badge on the ranked rows lets you re-rank it. The balance is read from `kick.com/api/v2/channels/<channel>/points` once per refresh for the channel being watched, and logged as `Channel points on <channel>: <n> (+<gain> this watch)` at the first reading and then every 30 minutes. After 3 failed reads in a row (or a reply the miner cannot read) the reads stop for an hour. The reply shape of the balance route and whether the viewer connection earns points at all are not confirmed against real Kick; the log lines `Points reply fields:` and `Followed reply fields:` list the key names of the first replies. The balance shows on Main and on the followed rows only once it has been read.
+Unranked follows are ordered by channel points: channels whose balance rose during a watch first (earning), then channels not read yet (unknown), then channels whose balance stayed flat after 15 minutes of watching (flat), each group by name. A flat channel is never excluded, and the badge on the ranked rows lets you re-rank it. The balance is read from `kick.com/api/v2/channels/<channel>/points` once per refresh for the channel being watched, and logged as `Channel points on <channel>: <n> (+<gain> this watch)` at the first reading and then every 30 minutes. After 3 failed reads in a row (or a reply the miner cannot read) the reads stop for an hour. The reply shape of the balance route and whether the viewer connection earns points at all are not confirmed against real Kick; the log line `Points reply fields:` lists the key names of the first reply. The balance shows on Main and on the followed rows only once it has been read.
 
 If a case still needs watch time and nothing on the list or among your follows is live, the miner watches a live channel from a campaign's category until the minutes are met, see [Reward cases](#reward-cases-and-the-daily-reward). Main shows "<case>: N min left" with the name of the case that needs the most minutes. A campaign that becomes watchable takes over at the next refresh, within 5 minutes.
 
@@ -317,7 +322,7 @@ Settings and the session survive, because they live in the mounted folders.
 
 | Symptom | Cause and fix |
 |---------|---------------|
-| Dashboard returns HTTP 400 | The Host header is a hostname and `PUBLIC_BASE_URL` is not set, or the Host differs from `PUBLIC_BASE_URL` (for example a reverse proxy that does not pass the Host on). Use the IP address, set `PUBLIC_BASE_URL`, or make the proxy pass the Host. |
+| Dashboard returns HTTP 400 | The Host header is a hostname the dashboard does not accept (see [Time zone and hostname](#time-zone-and-hostname)), or a reverse proxy does not pass the Host on. Use the IP address, add the name to `ALLOWED_HOSTS`, set `PUBLIC_BASE_URL`, or make the proxy pass the Host. |
 | The sign-in window stays black | Paste the `session_token` cookie value into the dashboard (see [Option 2](#option-2-paste-a-session-token)), or write `data/session.json` by hand with one cookie: `{"name": "session_token", "value": "<id>\|<token>", "domain": ".kick.com"}`. The miner checks a pasted token with one request to Kick: `session_token_rejected` means Kick refused it, `session_token_invalid` means the format is wrong. |
 | Sign-in is refused with `password_required` | Set the dashboard password in Settings first. |
 | `BROWSER_ISOLATION` (HTTP `session_browser_isolation`) | `data/` or `logs/` can be read by everyone or is owned by the browser user, or `browser/` is not owned by uid 10001. Run `chmod 700 data logs` and `chown 10001:10001 browser` on the host and restart. |

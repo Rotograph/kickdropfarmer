@@ -287,6 +287,78 @@ class TestDashboardAuth:
         connection = SimpleNamespace(headers={"host": host})
         assert origin.host_allowed(connection) is allowed
 
+    @pytest.mark.parametrize(
+        ("host", "allowed"),
+        [
+            ("kdm", True),
+            ("my_nas:8080", True),
+            ("localhost.", True),
+            ("app.localhost", True),
+            ("KDM.Local", True),
+            ("kdm.local.:8080", True),
+            ("kdm.home.arpa", True),
+            ("nas.lab.internal:8080", True),
+            ("kdm.example", True),  # listed
+            ("KDM.Example.:8080", True),
+            ("nas.example", True),
+            ("sub.kdm.example", False),
+            ("kdm.example.evil.test", False),
+            ("evil.test", False),
+            ("kdm.lan", False),
+            ("kdm.local.evil.test", False),
+            ("kdm.evillocal", False),
+            ("arpa.test", False),
+            (".local", False),
+            ("kdm..local", False),
+            ("kdm.local..", False),
+            ("kdm.local:", False),
+            ("kdm.local:80:80", False),
+            ("user@kdm", False),
+            ("kdm/evil.test", False),
+            ("kdm evil.test", False),
+            ("kdm,evil.test", False),
+            (":8080", False),
+            ("", False),
+        ],
+    )
+    def test_lan_names_are_trusted_and_other_names_only_when_listed(self, host, allowed):
+        # A foreign website cannot make a browser resolve a LAN name to this server.
+        origin = DashboardOrigin("", " kdm.example, ,NAS.example.,")
+        assert origin.host_allowed(SimpleNamespace(headers={"host": host})) is allowed
+
+    @pytest.mark.parametrize(
+        "value",
+        ["http://kdm.example", "kdm.example:8080", "*.example", "kdm..example", "kdm example"],
+    )
+    def test_allowed_hosts_takes_names_only(self, value):
+        with pytest.raises(ValueError, match="ALLOWED_HOSTS") as error:
+            DashboardOrigin("", value)
+        assert value not in str(error.value)
+
+    def test_a_listed_host_works_without_a_public_url(self, tmp_path, fake_miner, fake_login):
+        auth = WebAuth(tmp_path / "web_auth.json", allowed_hosts="kdm.example")
+        app = create_app(fake_miner, fake_login, auth, LogBuffer())
+        headers = {"X-KDM-Request": "1", "Origin": "http://kdm.example:8080"}
+        with TestClient(app, base_url="http://kdm.example:8080", headers=headers) as browser:
+            assert browser.post("/api/miner/start").status_code == 200
+            # The name is trusted, not every page: other origins stay refused.
+            for origin in ("http://evil.test", "http://kdm.example", "null"):
+                response = browser.post("/api/miner/start", headers={"Origin": origin})
+                assert response.status_code == 403
+
+    def test_a_refused_host_is_logged_once_a_minute(self, client, monkeypatch, caplog):
+        now = time.monotonic()
+        monkeypatch.setattr("src.web.auth.time.monotonic", lambda: now)
+        for host in ("evil.test", "evil.test", "other.test"):
+            assert client.get("/api/state", headers={"Host": host}).status_code == 400
+        assert client.get("/healthz", headers={"Host": "evil.test"}).status_code == 200
+        [line] = [r.getMessage() for r in caplog.records if r.name == "src.web.auth"]
+        assert "'evil.test'" in line and "ALLOWED_HOSTS" in line
+        monkeypatch.setattr("src.web.auth.time.monotonic", lambda: now + 61)
+        assert client.get("/", headers={"Host": "x" * 5000 + ".test"}).status_code == 400
+        [_, line] = [r.getMessage() for r in caplog.records if r.name == "src.web.auth"]
+        assert "xxx" in line and len(line) < 250
+
     def by_address(self, tmp_path, fake_miner, fake_login, hashed, public, base_url, origin):
         auth = WebAuth(tmp_path / "web_auth.json", public)
         auth.save(hashed, {})
@@ -554,6 +626,39 @@ class TestAuthStorageAndSockets:
         assert "idle" not in sio.tokens
         assert "idle" not in sio.expirations
         timer.cancel.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_refused_socket_is_forgotten_without_a_disconnect_event(self, tmp_path, hashed):
+        # Socket.IO fires that event only for a sid its manager still knows.
+        auth = WebAuth(tmp_path / "auth.json")
+        auth.save(hashed, {auth.digest("token"): time.time() + 60})
+        sio = AuthSocketServer(auth)
+        sio.register("gone", {"type": "websocket", "headers": [(b"cookie", b"kdm_session=token")]})
+        timer = sio.expirations["gone"]
+        auth.save(hashed, {})
+        await sio.prune()
+        assert sio.tokens == {} and sio.expirations == {} and timer.cancelled()
+
+    @pytest.mark.asyncio
+    async def test_registering_again_cancels_the_old_expiry(self, tmp_path, hashed):
+        auth = WebAuth(tmp_path / "auth.json")
+        auth.save(hashed, {auth.digest("token"): time.time() + 60})
+        sio = AuthSocketServer(auth)
+        scope = {"type": "websocket", "headers": [(b"cookie", b"kdm_session=token")]}
+        assert sio.register("again", scope)
+        first = sio.expirations["again"]
+        assert sio.register("again", scope)
+        assert first.cancelled() and not sio.expirations["again"].cancelled()
+        assert not sio.register("again", {"type": "websocket", "headers": []})
+        assert sio.tokens == {} and sio.expirations == {}
+
+    def test_disabling_protection_forgets_every_socket(self, protected):
+        # A token left behind would count as an open dashboard for good.
+        sio = protected.app.app.engineio_server
+        login(protected)
+        sio.tokens["gone"] = "old"
+        assert configure(protected, "disable", PASSWORD).status_code == 200
+        assert sio.tokens == {}
 
     @pytest.mark.asyncio
     async def test_provisional_socket_cannot_receive_private_broadcast(self, tmp_path, monkeypatch):

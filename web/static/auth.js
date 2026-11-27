@@ -122,7 +122,16 @@ document.addEventListener('DOMContentLoaded', () => {
     refresh(false);
     if (typeof socket !== 'undefined') {
         socket.on('disconnect', reason => { if (reason === 'io server disconnect') refresh(true); });
-        socket.on('connect_error', () => refresh(false));
+        // A refused connection can mean an ended session. The client tries every few seconds, so ask at most once per 15 s,
+        // and in a hidden tab only when it is looked at again.
+        let askedAt = -Infinity;
+        const stillSignedIn = () => {
+            if (document.hidden || socket.connected || performance.now() - askedAt < 15000) return;
+            askedAt = performance.now();
+            dashboardAuth.refresh().catch(() => {});
+        };
+        socket.on('connect_error', stillSignedIn);
+        document.addEventListener('visibilitychange', stillSignedIn);
     }
 });
 

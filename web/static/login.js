@@ -13,6 +13,7 @@ const LOGIN_TEXT = {
     password_required: 'Set a dashboard password first.',
     session_token_invalid: 'That is not a Kick session token. Copy the whole session_token value.',
     session_token_rejected: 'Kick did not accept that token. It may have expired; copy a fresh one.',
+    too_soon: 'Wait a few seconds before trying another token.',
     kick_unavailable: 'Kick could not be reached. Try again later.',
 };
 
@@ -23,14 +24,15 @@ class LoginPanel {
         this.fetcher = fetcher;
         this.viewerFactory = viewerFactory;
         this.data = null;
+        this.drawn = '';  // the status update() drew last
         this.busy = false;
         this.actionError = '';
         this.viewerError = '';
         this.viewer = null;
         this.viewerAttempt = null;
         this.viewerRevision = 0;
-        this.element('kick-login-finish').addEventListener('click', () => this.action('finish'));
-        this.element('kick-login-retry').addEventListener('click', () => this.retry());
+        this.element('kick-login-finish').addEventListener('click', () => { if (!this.off('kick-login-finish')) this.action('finish'); });
+        this.element('kick-login-retry').addEventListener('click', () => { if (!this.off('kick-login-retry')) this.retry(); });
         // noVNC forwards every key to the remote window; blur() lets a keyboard user leave the canvas.
         this.element('kick-login-release').addEventListener('click', () => {
             this.viewer?.blur();
@@ -40,16 +42,24 @@ class LoginPanel {
             event.preventDefault();
             this.useToken();
         });
-        this.element('kick-logout').addEventListener('click', () => this.logout());
+        this.element('kick-logout').addEventListener('click', () => { if (!this.off('kick-logout')) this.logout(); });
         document.addEventListener('kdm-auth', () => this.render());
     }
 
     element(id) { return this.doc.getElementById(id); }
 
+    // aria-disabled keeps the keyboard focus on a control while a request runs; its handler must check.
+    off(id) { return this.element(id).getAttribute('aria-disabled') === 'true'; }
+    setOff(id, value) { this.element(id).setAttribute('aria-disabled', String(Boolean(value))); }
+
     // The server refuses sign-in actions and the viewer while no dashboard password is set.
     passwordMissing() { return dashboardAuth.enabled === false; }
 
+    // Called on every state event; everything else that changes the panel calls render() itself.
     update(status, signedIn) {
+        const key = JSON.stringify([status, signedIn]);
+        if (key === this.drawn) return;
+        this.drawn = key;
         this.data = status;
         this.signedIn = signedIn;
         this.render();
@@ -59,6 +69,7 @@ class LoginPanel {
         const state = this.data?.state;
         const missing = this.passwordMissing();
         const live = state === 'sign_in' && dashboardAuth.enabled !== null && !missing;
+        if (!live) this.viewerError = '';
         let message = LOGIN_TEXT[state] || '';
         if (state === 'error' && this.data.error) message += ' (' + this.data.error + ')';
         if (missing || (state === 'idle' && this.signedIn)) message = '';
@@ -71,13 +82,13 @@ class LoginPanel {
         this.element('kick-login-help').hidden = !live || Boolean(this.viewerError);
         say('kick-login-error', LOGIN_TEXT[this.actionError] || '');
         this.element('kick-login-finish').hidden = !live;
-        this.element('kick-login-finish').disabled = this.busy;
+        this.setOff('kick-login-finish', this.busy);
         this.element('kick-login-release').hidden = !live;
         this.element('kick-login-retry').hidden = missing || !(this.viewerError || state === 'error');
-        this.element('kick-login-retry').disabled = this.busy;
+        this.setOff('kick-login-retry', this.busy);
         this.element('kick-vnc').hidden = !live || this.viewerError === 'viewer_unavailable';
-        this.element('kick-token-submit').disabled = this.busy || missing;
-        this.element('kick-logout').disabled = this.busy || !this.signedIn;
+        this.setOff('kick-token-submit', this.busy || missing);
+        this.setOff('kick-logout', this.busy || !this.signedIn);
         this.syncViewer(live);
     }
 
@@ -93,7 +104,6 @@ class LoginPanel {
     async syncViewer(live) {
         if (!live) {
             if (this.viewerAttempt !== null) this.disconnectViewer();
-            this.viewerError = '';
             return;
         }
         const attempt = this.data.attempt;
@@ -144,7 +154,7 @@ class LoginPanel {
     }
 
     async useToken() {
-        if (this.busy) return;
+        if (this.busy || this.off('kick-token-submit')) return;  // Enter in the field submits even while the button is off
         const input = this.element('kick-token');
         const token = input.value;
         input.value = '';

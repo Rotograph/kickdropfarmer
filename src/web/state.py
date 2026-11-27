@@ -1,3 +1,4 @@
+import inspect
 import logging
 from collections import deque
 from datetime import UTC, datetime
@@ -7,9 +8,11 @@ from src.selection import (
     can_finish,
     finish_info,
     link_key,
+    needs,
     next_reward,
     override_usable,
     points_key,
+    skip_code,
 )
 from src.web import auth as auth_module
 from src.web.diagnostics import redact_log
@@ -17,24 +20,39 @@ from src.web.diagnostics import redact_log
 
 CHANNELS_SHOWN = 24
 QUEUE_SHOWN = 10
+MAX_LOG_LINE = 4096
+# Reasons ranked() decides now; miner.skipped, refreshed at the next pick, may be older.
+RANKED_CODES = {
+    "game_not_listed",
+    "channels_blocked",
+    "rewards_ignored",
+    "link",
+    "refused",
+    "uncredited",
+}
 
 
 class LogBuffer(logging.Handler):
     def __init__(self):
         super().__init__()
         self.lines: deque[str] = deque(maxlen=200)
+        self.fresh: deque[str] = deque(maxlen=200)  # added since the last push to the browsers
         self.on_change = lambda: None
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             # The dashboard log is readable without a password, so secrets never enter it.
-            self.lines.append(redact_log(self.format(record)))
+            # Cut after redacting: the first half of a secret is too short for the rules.
+            line = redact_log(self.format(record))[:MAX_LOG_LINE]
+            self.lines.append(line)
+            self.fresh.append(line)
             self.on_change()
         except Exception:
             self.handleError(record)
 
     def clear(self) -> None:
         self.lines.clear()
+        self.fresh.clear()
         self.on_change()
 
 
@@ -55,14 +73,12 @@ def followed_rows(miner) -> dict:
             "points": found and {"balance": found["balance"], "state": found["state"]},
         }
 
-    ranked = set(s.idle_channels)
+    ranked, blocked = set(s.idle_channels), set(s.blocked_channels)
     follows = sorted(miner.followed, key=lambda f: points_key(miner.points, f))
     return {
         "ranked": [row(c) for c in s.idle_channels],
         "unranked": [
-            row(c)
-            for c in follows
-            if c.lower() not in ranked and c.lower() not in s.blocked_channels
+            row(c) for c in follows if c.lower() not in ranked and c.lower() not in blocked
         ],
     }
 
@@ -91,14 +107,23 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
     # stream.kick.com one answers 403 and is blocked by Chrome, so it is not used.
     thumbnail = ""
     if target is not None:
-        thumbnail = (
-            next((c.thumbnail for c in miner.channels if c.slug.lower() == watching), "")
-            or miner.thumbnail
-        )
+        thumbnail = (watched.thumbnail if watched else "") or miner.thumbnail
     claim = miner.claims[0] if miner.claims else None
-    ranking = miner.ranking()
+    # The same clock for the whole snapshot, once the miner takes it.
+    takes_now = "now" in inspect.signature(miner.ranking).parameters
+    ranking = miner.ranking(now=now) if takes_now else miner.ranking()
     # Balance of the watched (mining or idle) channel; None until one was parsed.
     channel = target.channel if target else miner.idle_channel
+    order_ids = {c.id for c in ranking.order}
+
+    def skip_reason(c) -> str:
+        if target is not None and target.campaign.id == c.id:
+            return ""
+        if c.id in ranking.skipped:
+            return ranking.skipped[c.id]
+        old = miner.skipped.get(c.id, "")
+        return old if c.id in order_ids and skip_code(old) not in RANKED_CODES else ""
+
     balance = miner.points.get(channel.slug.lower()) if channel else None
     return {
         "miner": {
@@ -121,6 +146,7 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
             "daily_case": miner.daily_case if left else "",
             "ignored_rewards": miner.settings.ignored_rewards,
             "paused_until": miner.settings.paused_until,
+            "settings_rev": getattr(miner, "settings_rev", 0),
         },
         "target": None
         if target is None
@@ -153,13 +179,14 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
                 "viewers": c.viewers,
                 "title": c.title,
                 "live": c.live,
-                "watching": c.slug.lower() == watching,
-                "followed": c.slug.lower() in followed,
-                "blocked": c.slug.lower() in blocked,
-                "cooling": c.slug.lower() in cooling,
-                "override": bool(picked) and c.slug.lower() == picked,
+                "watching": slug == watching,
+                "followed": slug in followed,
+                "blocked": slug in blocked,
+                "cooling": slug in cooling,
+                "override": bool(picked) and slug == picked,
             }
             for c in shown
+            for slug in [c.slug.lower()]
         ],
         "cases": miner.case_rows(),
         "channels_at": _iso(miner.channels_at),
@@ -185,7 +212,11 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
         if claim is None
         else {"reward": claim["reward"], "campaign": claim["campaign"], "at": claim["at"]},
         "version": auth_module.VERSION,
-        "followed": {"loaded": miner.followed_loaded, "count": len(miner.followed)},
+        "followed": {
+            "loaded": miner.followed_loaded,
+            "count": len(miner.followed),
+            "rev": getattr(miner, "followed_rev", 0),
+        },
         "cooldowns": [{"slug": s, "seconds_left": n} for s, n in cooldowns],
         "claims_count": len(miner.claims),
         "claims_latest": miner.claims[0]["at"] if miner.claims else "",
@@ -203,21 +234,24 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
                 "preferred": c.id in preferred,
                 "channel_override": overrides.get(c.id, ""),
                 "override_usable": not overrides.get(c.id)
-                or (
-                    overrides[c.id] not in miner.settings.blocked_channels
-                    and override_usable(c, overrides[c.id])
-                ),
+                or (overrides[c.id] not in blocked and override_usable(c, overrides[c.id])),
                 "connect_url": c.connect_url,
                 "link_url": c.link_url,
                 "organization": c.organization,
-                "link_key": link_key(c),
-                "link_state": miner.settings.link_state.get(link_key(c)),
+                "link_state": miner.settings.link_state.get(key),
                 "finish": finish,
                 "can_finish": can_finish(c, now, ignored),
-                "will_finish": (finish or {}).get("will_finish"),
-                "skip_reason": ""
-                if target is not None and target.campaign.id == c.id
-                else miner.skipped.get(c.id, ""),
+                "skip_reason": reason,
+                "skip_code": skip_code(reason),
+                "needs": needs(
+                    c,
+                    now,
+                    ranking.skipped.get(c.id, ""),
+                    disabled=disabled,
+                    refused=miner.refused,
+                    ignored=ignored,
+                ),
+                "sponsor": key,
                 "rewards": [
                     {
                         "id": r.id,
@@ -231,7 +265,9 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
                 ],
             }
             for c in miner.campaigns
+            for key in [link_key(c)]
             for finish in [finish_info(c, now, ignored)]
+            for reason in [skip_reason(c)]
         ],
         "discord": miner.discord.status(),
         "session": {

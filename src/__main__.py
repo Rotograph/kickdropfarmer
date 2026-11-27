@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 import logging
 import logging.handlers
 import os
@@ -43,37 +42,56 @@ async def main() -> None:
         None,
         history_path=DATA_DIR / "claims.json",
     )
-    login = LoginFlow(miner.accept_cookies)
-    miner.login = login
-    auth = WebAuth(DATA_DIR / "web_auth.json", os.environ.get("PUBLIC_BASE_URL", ""))
-    app = create_app(miner, login, auth, logs)
-    server = uvicorn.Server(
-        uvicorn.Config(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8080")))
+    auth = WebAuth(
+        DATA_DIR / "web_auth.json",
+        os.environ.get("PUBLIC_BASE_URL", ""),
+        os.environ.get("ALLOWED_HOSTS", ""),
     )
-    # After Config, which sets up uvicorn's loggers: the 30 s healthcheck would bury the miner lines.
-    logging.getLogger("uvicorn.access").addFilter(lambda r: "/healthz " not in r.getMessage())
+    # Without a password nobody can reach the sign-in browser, so it would run for nothing.
+    login = LoginFlow(miner.accept_cookies, can_start=lambda: auth.enabled)
+    miner.login = login
+    shutting_down = asyncio.Event()
+    app = create_app(miner, login, auth, logs, shutting_down)
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host="0.0.0.0",
+            port=int(os.environ.get("PORT", "8080")),
+            # Its records go to the handlers above, from warning up: the info lines hold client
+            # addresses and Socket.IO session ids.
+            log_config=None,
+            log_level="warning",
+            access_log=False,
+            timeout_graceful_shutdown=5,
+        )
+    )
     miner_task = asyncio.create_task(miner.run())
+
+    def stop() -> None:
+        shutting_down.set()  # ends the open noVNC viewers, which serve() waits for
+        server.should_exit = True
 
     def miner_done(task: asyncio.Task) -> None:
         # A dead miner would leave /healthz green; exit so the container restarts.
         if not task.cancelled() and task.exception() is not None:
             log_crash(task.exception())
-            server.should_exit = True
+            stop()
 
     miner_task.add_done_callback(miner_done)
     loop = asyncio.get_running_loop()
-    # uvicorn re-raises the captured SIGTERM after serve(); this handler makes that a no-op so the cleanup in finally runs.
+    # uvicorn re-raises the captured signal after serve(); this handler makes that a no-op, so the
+    # cleanup in finally runs.
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, lambda: setattr(server, "should_exit", True))
+        loop.add_signal_handler(sig, stop)
     try:
         await server.serve()
     finally:
-        # Miner.run stops its own watch when cancelled; awaiting it keeps that ahead of http.close().
+        miner.on_change = login.on_change = logs.on_change = lambda: None  # no more pushes
         miner_task.cancel()
-        await asyncio.gather(miner_task, return_exceptions=True)
-        with contextlib.suppress(Exception):
-            await login.stop()
+        # Miner.run stops its own watch when cancelled; awaiting it keeps that ahead of http.close().
+        await asyncio.gather(miner_task, login.stop(), return_exceptions=True)
         await http.close()
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

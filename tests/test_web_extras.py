@@ -1,17 +1,22 @@
+import asyncio
 import json
 import logging
 import re
+import signal
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
 
+from src import __main__ as entry
 from src.kick.models import Campaign, ChannelInfo, Reward
 from src.web.app import create_app
-from src.web.diagnostics import redact, redact_log
+from src.web.auth import WebAuth
+from src.web.diagnostics import diagnostics, redact, redact_log
 from src.web.state import LogBuffer, snapshot
 
 
@@ -234,6 +239,8 @@ LONG_RUNS = [
         ("Cookie: x+cookie=\na=1", "Cookie: x+[redacted]"),  # the value is on the next line
         ("https://cookie=123a=1 end", "https://[redacted]"),  # a pair inside a long run
         ("cookie:\n\n  a=1\nnext", "[redacted]\nnext"),
+        ("COO\u212aIE: a=1", "[redacted]"),  # a Kelvin sign is a "k" for the rules
+        ("cook\u0130e: a=1", "[redacted]"),
     ],
 )
 def test_redact_cookie_header_and_value_lines(line, out):
@@ -287,6 +294,12 @@ def test_diagnostics_download(logs_client, fake_miner):
         "blocked_channels",
         "ignored_rewards",
         "channel_overrides",
+        "mining_order",
+        "mine_unlinked",
+        "open_cases",
+        "session_check",
+        "idle_watch",
+        "idle_channels",
     }
     assert data["miner"]["signed_in"] is True and data["miner"]["history_count"] == 1
     assert {"state", "mining_enabled", "paused_until", "path", "last_refresh"} <= set(data["miner"])
@@ -297,6 +310,34 @@ def test_diagnostics_keeps_only_last_200_lines(logs_client):
     logs_client.logs.lines.clear()
     logs_client.logs.lines.extend(f"line {i}" for i in range(200))
     assert len(logs_client.get("/api/diagnostics").json()["logs"]) == 200
+
+
+def test_diagnostics_download_needs_a_pause(logs_client, monkeypatch):
+    assert logs_client.get("/api/diagnostics").status_code == 200
+    again = logs_client.get("/api/diagnostics")
+    assert again.status_code == 429 and again.json() == {"detail": "too_soon"}
+    monkeypatch.setattr("src.web.app.DIAGNOSTICS_EVERY", 0.0)
+    assert logs_client.get("/api/diagnostics").status_code == 200
+
+
+def test_diagnostics_scrub_every_form_of_the_live_secrets(fake_miner):
+    # Outside the log lines no rule runs, so only the final scrub stands here.
+    url = "https://discord.com/api/webhooks/123456789/AbC-dEf_ghi"
+    fake_miner.sessions.save([{"name": "session_token", "value": TOKEN, "domain": ".kick.com"}])
+    fake_miner.settings.discord_url = url
+    fake_miner.campaigns = [camp([])]
+    fake_miner.skipped = {"c": f"{TOKEN} {TOKEN.replace('|', '%7C')} {url} end"}
+    data = json.loads(diagnostics(fake_miner, LogBuffer()))
+    assert data["miner"]["skipped"] == {"C": "[redacted] [redacted] [redacted] end"}
+
+
+def test_diagnostics_drop_the_oldest_lines_over_two_mebibytes(fake_miner):
+    logs = LogBuffer()
+    logs.lines.extend(f"{i} " + "\u00e9 " * 2040 for i in range(200))  # JSON takes 6 bytes for it
+    text = diagnostics(fake_miner, logs)
+    kept = [int(line.split()[0]) for line in json.loads(text)["logs"]]
+    assert len(text.encode()) <= 2 * 1024 * 1024
+    assert len(kept) >= 50 and kept == list(range(200 - len(kept), 200))
 
 
 def test_diagnostics_needs_a_session(logs_client, web_auth):
@@ -367,6 +408,14 @@ def buffered(*messages):
     for message in messages:
         logs.emit(logging.LogRecord("t", logging.INFO, "", 0, message, None, None))
     return list(logs.lines)
+
+
+def test_log_buffer_cuts_a_long_line_after_redacting():
+    (line,) = buffered("a b " * 2000)
+    assert len(line) == 4096
+    # Cut first, "Bearer 123|AbCdE" would be left: too short for every rule.
+    (line,) = buffered("x " * 2040 + f"Bearer {TOKEN} end")
+    assert "123|" not in line and "[redacted]" in line
 
 
 CLAIM = (
@@ -588,3 +637,131 @@ def test_snapshot_has_mining_order(fake_miner, fake_login):
     fake_miner.settings.mine_unlinked = True
     miner = snapshot(fake_miner, fake_login, LogBuffer())["miner"]
     assert (miner["mining_order"], miner["mine_unlinked"]) == ("ending_soonest", True)
+
+
+@pytest.fixture
+async def service(tmp_path, monkeypatch, fake_miner, fake_login):
+    """src/__main__.py on fakes: no Kick, port, browser or process signal. A test sets
+    miner.run, login.stop and serve (what uvicorn would do), then awaits main()."""
+    seen = SimpleNamespace(signals={}, order=[], miner=fake_miner, login=fake_login)
+    names = [None, "uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi"]
+    loggers = [logging.getLogger(name) for name in names]
+    before = [(x, x.handlers[:], x.level, x.propagate) for x in loggers]
+
+    def app(miner, login, auth, logs, stopping):
+        seen.auth, seen.logs, seen.stopping = auth, logs, stopping
+        seen.app = create_app(miner, login, auth, logs, stopping)
+        return seen.app
+
+    def flow(on_cookies, **options):
+        seen.options = options
+        return fake_login
+
+    class Server:
+        def __init__(self, config):
+            seen.server, self.config, self.should_exit = self, config, False
+
+        async def serve(self):
+            await asyncio.sleep(0)  # the miner starts
+            await seen.serve()
+
+    async def close():
+        seen.order.append("http")
+
+    monkeypatch.setattr(entry, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(entry, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(entry, "KickHTTP", lambda token: SimpleNamespace(close=close))
+    monkeypatch.setattr(entry, "Miner", lambda *args, **kwargs: fake_miner)
+    monkeypatch.setattr(entry, "LoginFlow", flow)
+    monkeypatch.setattr(entry, "create_app", app)
+    monkeypatch.setattr(entry.uvicorn, "Server", Server)
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "add_signal_handler", seen.signals.__setitem__, raising=False
+    )
+    yield seen
+    for logger, handlers, level, propagate in before:
+        for handler in logger.handlers:
+            if handler not in handlers:
+                handler.close()
+        logger.handlers, logger.propagate = handlers, propagate
+        logger.setLevel(level)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+async def test_shutdown_stops_miner_and_login_together_and_kick_last(service, sig):
+    together = asyncio.Barrier(2)
+
+    async def run():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            service.miner.on_change()
+            await asyncio.wait_for(together.wait(), 1)
+            service.order.append("miner")
+
+    async def stop():
+        service.login.on_change()
+        logging.getLogger("test").warning("the shutdown logs too")
+        await asyncio.wait_for(together.wait(), 1)
+        service.order.append("login")
+        raise RuntimeError("the desktop did not stop")
+
+    async def serve():
+        service.app.app.engineio_server.tokens["open"] = ""  # an open dashboard
+        assert not service.stopping.is_set() and not service.server.should_exit
+        service.signals[sig]()
+        assert service.stopping.is_set() and service.server.should_exit
+
+    service.miner.run, service.login.stop, service.serve = run, stop, serve
+    await asyncio.wait_for(entry.main(), 5)
+    assert sorted(service.order[:2]) == ["login", "miner"] and service.order[2:] == ["http"]
+    # No push was started for the changes the shutdown itself made.
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
+async def test_a_dead_miner_ends_the_service(service):
+    async def run():
+        raise ValueError(TOKEN)  # the traceback shows this line, not the value
+
+    async def stop():
+        service.order.append("login")
+
+    async def serve():
+        async with asyncio.timeout(1):
+            while not service.server.should_exit:
+                await asyncio.sleep(0)
+        assert service.stopping.is_set()
+
+    service.miner.run, service.login.stop, service.serve = run, stop, serve
+    await asyncio.wait_for(entry.main(), 5)
+    assert service.order == ["login", "http"]
+    text = "\n".join(service.logs.lines)
+    assert "Miner crashed: ValueError" in text and TOKEN not in text
+
+
+async def test_server_options_and_log_lines(service, monkeypatch):
+    monkeypatch.setenv("ALLOWED_HOSTS", "kdm.example")
+
+    async def forever():
+        await asyncio.Event().wait()
+
+    async def stop():
+        pass
+
+    async def serve():
+        server = logging.getLogger("uvicorn.error")
+        server.info("203.0.113.5 - WebSocket /socket.io/?sid=abc [accepted]")
+        server.error("Cancel 1 running task(s), timeout graceful shutdown exceeded")
+        logging.getLogger("uvicorn.access").info("GET /healthz 200")
+        assert not service.options["can_start"]()
+        service.auth.save(WebAuth.hash_password("test password only"), {})
+        assert service.options["can_start"]()
+
+    service.miner.run, service.login.stop, service.serve = forever, stop, serve
+    await asyncio.wait_for(entry.main(), 5)
+    assert service.auth.origin.host_allowed(SimpleNamespace(headers={"host": "kdm.example"}))
+    config = service.server.config
+    assert config.timeout_graceful_shutdown == 5 and config.access_log is False
+    text = "\n".join(service.logs.lines)
+    assert "timeout graceful shutdown exceeded" in text
+    assert "sid=" not in text and "/healthz" not in text

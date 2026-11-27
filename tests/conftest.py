@@ -34,6 +34,7 @@ class FakeMiner:
         self.campaigns, self.target, self.idle_channel = [], None, None
         self.daily_left, self.daily_case, self.rows = None, "", []
         self.skipped, self.claims = {}, []
+        self.refused: set[str] = set()
         self.channels, self.channels_at = [], None
         self.thumbnail = ""
         self.session_checked_at, self.session_check = None, ""

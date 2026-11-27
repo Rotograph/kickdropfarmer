@@ -1,7 +1,7 @@
 # Ported from rangermix/TwitchDropsMiner (MIT), tests/test_container_login.py at c04eabc.
 import asyncio
 import os
-import subprocess
+import socket
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,9 +21,11 @@ from src.auth.desktop import (
     stop_process,
 )
 from src.auth.session import SessionError, session_token
+from tests.test_session import OWNER_CHECK, cdp_server, methods
 
 
-TOKEN = [{"name": "session_token", "value": "t", "domain": ".kick.com"}]
+TOKEN = [{"name": "session_token", "value": "1%7Ct", "domain": ".kick.com"}]
+FAR_FUTURE = 4_000_000_000.0  # 2096
 
 
 class FakeDesktop:
@@ -185,20 +187,147 @@ def config_paths(tmp_path, monkeypatch):
         monkeypatch.setattr(desktop_module, name, tmp_path / name.lower())
 
 
+def root_in_container(tmp_path, monkeypatch):
+    """What the browser code needs to run for real: root, the browser user, private paths."""
+    isolation = isolation_for_test(monkeypatch)
+    config_paths(tmp_path, monkeypatch)
+    record_ownership(monkeypatch)
+    (tmp_path / "t").mkdir()
+    monkeypatch.setattr(desktop_module.tempfile, "tempdir", str(tmp_path / "t"))
+    monkeypatch.setattr(desktop_module.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(desktop_module, "_user_agents", {"/usr/bin/chromium": None})
+    return isolation
+
+
+def fake_programs(monkeypatch, *, display=b"7\n"):
+    """Start no program: Xvfb only writes `display` to its pipe, x11vnc only greets on its port."""
+    started = []
+
+    async def greet(_reader, writer):
+        writer.write(b"RFB 003.008\n")
+        await writer.drain()
+        writer.close()
+
+    async def spawn(program, *args, **options):
+        process = SimpleNamespace(pid=4000 + len(started), returncode=None)
+
+        async def wait():
+            process.returncode = 0
+
+        process.wait = wait
+        started.append(
+            SimpleNamespace(program=program, args=args, options=options, process=process)
+        )
+        if program == "Xvfb":
+            os.write(int(args[args.index("-displayfd") + 1]), display)
+        if program == "x11vnc":
+            process.server = await asyncio.start_server(
+                greet, "127.0.0.1", int(args[args.index("-rfbport") + 1])
+            )
+        return process
+
+    monkeypatch.setattr(desktop_module.asyncio, "create_subprocess_exec", spawn)
+    return started
+
+
+async def test_desktop_runs_a_window_manager_and_a_loopback_vnc_server(
+    tmp_path, monkeypatch, killpg_calls
+):
+    root_in_container(tmp_path, monkeypatch)
+    started = fake_programs(monkeypatch)
+    async with ContainerDesktop() as desktop:
+        assert desktop.environment["DISPLAY"] == ":7"
+    started[-1].process.server.close()
+    assert [p.program for p in started] == ["Xvfb", "openbox", "x11vnc"]
+    xvfb, _, vnc = started
+    assert "1280x800x24" in xvfb.args
+    assert "-localhost" in vnc.args and str(desktop.port) in vnc.args
+    assert {pid for pid, _ in killpg_calls} == {4000, 4001, 4002}
+    assert list((tmp_path / "t").iterdir()) == []
+
+
+async def test_desktop_without_vnc_runs_only_xvfb(tmp_path, monkeypatch, killpg_calls):
+    root_in_container(tmp_path, monkeypatch)
+    started = fake_programs(monkeypatch)
+    monkeypatch.setattr(
+        desktop_module.shutil, "which", lambda name: name if name == "Xvfb" else None
+    )
+    for name in ("loopback_port", "asyncio.open_connection"):
+        monkeypatch.setattr(f"src.auth.desktop.{name}", MagicMock(side_effect=AssertionError(name)))
+    async with ContainerDesktop(vnc=False, screen="640x360x16") as desktop:
+        assert desktop.environment["DISPLAY"] == ":7" and desktop.root.is_dir()
+        assert desktop.processes == [started[0].process]
+    (xvfb,) = started
+    screen = xvfb.args.index("-screen")
+    assert xvfb.program == "Xvfb" and xvfb.args[screen : screen + 3] == (
+        "-screen",
+        "0",
+        "640x360x16",
+    )
+    assert xvfb.options["user"] == 10001 and xvfb.options["start_new_session"]
+    assert {pid for pid, _ in killpg_calls} == {4000}
+    assert list((tmp_path / "t").iterdir()) == []
+
+
+async def test_an_xvfb_that_closes_its_display_pipe_is_not_waited_for(tmp_path, monkeypatch):
+    root_in_container(tmp_path, monkeypatch)
+    started = fake_programs(monkeypatch, display=b"")
+    with pytest.raises(SessionError, match="BROWSER_START"):
+        await asyncio.wait_for(ContainerDesktop(vnc=False).__aenter__(), 2)
+    assert started[0].process.returncode == 0  # stopped
+
+
+async def test_desktop_stops_its_processes_at_the_same_time(tmp_path, monkeypatch):
+    stopping, all_stopping = [], asyncio.Event()
+
+    async def stop(process):
+        stopping.append(process.pid)
+        if len(stopping) == 3:
+            all_stopping.set()
+        await all_stopping.wait()  # one after the other would hang here
+        if process.pid == 12:
+            raise SessionError("BROWSER_STOP")
+
+    monkeypatch.setattr(desktop_module, "stop_process", stop)
+    desktop = ContainerDesktop(vnc=False)
+    desktop.root = tmp_path / "root"
+    desktop.root.mkdir()
+    desktop.processes = [SimpleNamespace(pid=pid) for pid in (11, 12, 13)]
+    with pytest.raises(SessionError, match="BROWSER_STOP"):
+        await asyncio.wait_for(desktop.close(), 1)
+    assert stopping == [13, 12, 11] and desktop.processes == []
+    assert not (tmp_path / "root").exists()
+
+
+async def test_desktop_close_still_refuses_an_unsafe_pid(killpg_calls):
+    desktop = ContainerDesktop(vnc=False)
+
+    async def wait():
+        desktop_process.returncode = 0
+
+    desktop_process = SimpleNamespace(pid=4242, returncode=None, wait=wait)
+    desktop.processes = [desktop_process, SimpleNamespace(pid=1, returncode=None)]
+    with pytest.raises(SessionError, match="BROWSER_STOP"):
+        await desktop.close()
+    assert {pid for pid, _ in killpg_calls} == {4242}
+
+
 def test_prepare_profile_creates_and_owns_without_following_links(tmp_path, monkeypatch):
     iso = isolation_for_test(monkeypatch)
     config_paths(tmp_path, monkeypatch)
     owned = record_ownership(monkeypatch)
     profile = tmp_path / "browser" / "profile"
     prepare_profile(iso, profile)
-    for path in (profile.parent, profile, profile / "tmp"):
+    for path in (profile.parent, profile):
         ino = path.stat().st_ino
         assert (ino, 10001, 10001) in owned and (ino, 0o700) in owned
     assert (tmp_path / "data_dir").stat().st_mode & 0o777 == 0o700
-    prepare_profile(iso, profile)  # an existing profile and tmp are reused
+    (profile / "Default").mkdir()
+    prepare_profile(iso, profile)  # an existing profile is reused
+    assert list(profile.iterdir()) == [profile / "Default"]
 
 
-@pytest.mark.parametrize("link", ["profile", "tmp"])
+@pytest.mark.parametrize("link", ["profile", "browser"])
 def test_prepare_profile_refuses_symlinks(tmp_path, monkeypatch, link):
     iso = isolation_for_test(monkeypatch)
     config_paths(tmp_path, monkeypatch)
@@ -206,12 +335,11 @@ def test_prepare_profile_refuses_symlinks(tmp_path, monkeypatch, link):
     target = tmp_path / "target"
     target.mkdir()
     profile = tmp_path / "browser" / "profile"
-    profile.parent.mkdir()
     if link == "profile":
+        profile.parent.mkdir()
         profile.symlink_to(target)
     else:
-        profile.mkdir()
-        (profile / "tmp").symlink_to(target)
+        profile.parent.symlink_to(target)
     before = target.stat()
     with pytest.raises(SessionError, match="BROWSER_ISOLATION"):
         prepare_profile(iso, profile)
@@ -220,29 +348,155 @@ def test_prepare_profile_refuses_symlinks(tmp_path, monkeypatch, link):
     assert (after.st_uid, after.st_mode) == (before.st_uid, before.st_mode)
 
 
-async def test_login_flow_passes_cookies_and_requires_session_token():
+SINGLETONS = ("SingletonLock", "SingletonSocket", "SingletonCookie")
+
+
+@pytest.mark.parametrize(
+    ("lock", "kept"),
+    [
+        ("{host}-{pid}", True),  # a live process on this host may still use the profile
+        ("old-container-{pid}", False),  # Chromium itself refuses the profile on this one
+        ("{host}x-{pid}", False),
+        ("{host}-4194305", False),  # above the kernel's pid limit, so never alive
+        ("{host}-", False),
+        ("{host}-self", False),  # /proc/self exists
+        ("{host}-../1", False),
+        ("nonsense", False),
+        (None, False),
+    ],
+)
+def test_prepare_profile_clears_only_a_stale_chromium_lock(tmp_path, monkeypatch, lock, kept):
+    iso = isolation_for_test(monkeypatch)
+    config_paths(tmp_path, monkeypatch)
+    record_ownership(monkeypatch)
+    profile = tmp_path / "browser" / "profile"
+    (profile / "Default").mkdir(parents=True)
+    target = tmp_path / "target"
+    target.write_text("not ours")
+    if lock:
+        owner = lock.format(host=socket.gethostname(), pid=os.getpid())
+        (profile / "SingletonLock").symlink_to(owner)
+    (profile / "SingletonSocket").symlink_to(target)
+    (profile / "SingletonCookie").symlink_to("1234567890")
+    prepare_profile(iso, profile)
+    left = {path.name for path in profile.iterdir()}
+    assert left == {"Default", *(SINGLETONS if kept else ())}
+    assert target.read_text() == "not ours"  # the links go, never what they point to
+
+
+def test_prepare_profile_replaces_a_plain_file_lock_and_refuses_a_directory(tmp_path, monkeypatch):
+    iso = isolation_for_test(monkeypatch)
+    config_paths(tmp_path, monkeypatch)
+    record_ownership(monkeypatch)
+    profile = tmp_path / "browser" / "profile"
+    profile.mkdir(parents=True)
+    (profile / "SingletonLock").write_text("x")
+    prepare_profile(iso, profile)
+    assert list(profile.iterdir()) == []
+    (profile / "SingletonLock").mkdir()
+    with pytest.raises(SessionError, match="BROWSER_ISOLATION"):
+        prepare_profile(iso, profile)
+
+
+async def test_login_flow_passes_only_kick_cookies_in_the_stored_form():
+    chromium_only = {"size": 14, "session": False, "priority": "Medium", "sourceScheme": "Secure"}
+    kept = {
+        "name": "session_token",
+        "value": "1%7Ct",
+        "domain": ".kick.com",
+        "path": "/",
+        "expires": FAR_FUTURE,
+        "secure": True,
+        "httpOnly": True,
+        "sameSite": "Lax",
+    }
     got = []
     flow = LoginFlow(
         lambda cookies: record(got, cookies),
         desktop_factory=FakeDesktop,
         browser_factory=fake_browser(
-            [{"name": "session_token", "value": "t", "domain": ".kick.com"}]
+            [{"name": "id", "value": "x", "domain": ".google.com"}, {**kept, **chromium_only}]
         ),
     )
     flow.request_login()
     await settle(flow, "sign_in")
     await flow.finish()
     await settle(flow, "idle")
-    assert got and got[0][0]["name"] == "session_token"
+    assert got == [[kept]]
 
 
-async def test_login_flow_without_token_errors():
-    flow = LoginFlow(noop_cookies, desktop_factory=FakeDesktop, browser_factory=fake_browser([]))
+@pytest.mark.parametrize(
+    "cookies",
+    [
+        [],
+        [{"name": "session_token", "value": "t", "domain": ".kick.com"}],  # no Kick token
+        [{"name": "session_token", "value": "1%7Ct%0D%0AX: y", "domain": ".kick.com"}],
+        [{"name": "session_token", "value": "1%7Ct", "domain": ".evilkick.com"}],
+    ],
+)
+async def test_login_flow_without_a_valid_token_errors(cookies):
+    got = []
+    flow = LoginFlow(
+        lambda cookies: record(got, cookies),
+        desktop_factory=FakeDesktop,
+        browser_factory=fake_browser(cookies),
+    )
     flow.request_login()
     await settle(flow, "sign_in")
     await flow.finish()
     await settle(flow, "error")
-    assert flow.status()["error"] == "LOGIN_MISSING"
+    assert flow.status()["error"] == "LOGIN_MISSING" and got == []
+
+
+async def test_login_closes_the_desktop_before_it_starts_the_capture_browser():
+    seen = []
+    factory = fake_browser(TOKEN)
+
+    def create(environment, *args, capture=False, **kwargs):
+        seen.append((capture, environment, FakeDesktop.instances[-1].closed, flow.desktop))
+        return factory(environment, *args, capture=capture, **kwargs)
+
+    flow = LoginFlow(noop_cookies, desktop_factory=FakeDesktop, browser_factory=create)
+    flow.request_login()
+    await settle(flow, "sign_in")
+    assert flow.desktop is FakeDesktop.instances[-1]
+    await flow.finish()
+    await settle(flow, "idle")
+    visible, capture = seen
+    assert visible[0] is False and visible[1] == {"DISPLAY": ":private"} and not visible[2]
+    # headless needs no display, and Xvfb, x11vnc and a second Chromium never run together
+    assert capture[0] is True and "DISPLAY" not in capture[1]
+    assert capture[2] is True and capture[3] is None
+
+
+async def test_login_waits_until_it_may_start():
+    allowed = False
+    factory = fake_browser(TOKEN)
+    flow = LoginFlow(
+        noop_cookies,
+        desktop_factory=FakeDesktop,
+        browser_factory=factory,
+        can_start=lambda: allowed,
+    )
+    desktops = len(FakeDesktop.instances)
+    flow.request_login()
+    await asyncio.sleep(0)
+    assert flow.status() == {"state": "idle", "error": None, "attempt": 0}
+    assert len(FakeDesktop.instances) == desktops and factory.browsers == []
+    allowed = True
+    flow.request_login()
+    await settle(flow, "sign_in")
+    await flow.stop()
+
+
+async def test_a_held_back_login_can_start_through_retry():
+    flow = LoginFlow(noop_cookies, desktop_factory=FakeDesktop, browser_factory=fake_browser(TOKEN))
+    flow.can_start = lambda: False  # wired after construction, as src/__main__.py will need
+    flow.request_login()
+    assert (await flow.retry())["state"] == "idle"
+    flow.can_start = lambda: True
+    assert (await flow.retry())["state"] == "starting"
+    await flow.stop()
 
 
 async def test_login_states_verify_and_clean_up_before_idle(tmp_path):
@@ -396,29 +650,113 @@ def test_capture_cannot_attach_a_foreign_or_malformed_browser(tmp_path, data):
     )
 
 
-async def test_cookies_checks_owner_before_reading(tmp_path, monkeypatch):
-    browser = ProfileChromium({}, tmp_path, "about:blank", capture=True)
-    browser.process = SimpleNamespace(pid=123)
-    browser.address = "http://127.0.0.1:9"
-    calls = []
-    replies = {
-        "SystemInfo.getProcessInfo": {"processInfo": [{"type": "browser", "id": 123}]},
-        "Storage.getCookies": {"cookies": TOKEN},
-    }
+def chromium_answers(owners):
+    """CDP replies of a Chromium whose owner check names the next pid of `owners` (the last one
+    stays); `Storage.setCookies` with a cookie called "crash" drops the connection."""
 
-    async def cdp(address, method, params=None, **_kwargs):
-        calls.append((address, method))
-        return replies[method]
+    async def reply(ws, data):
+        if data["method"] == "Storage.setCookies" and data["params"]["cookies"][0] == "crash":
+            await ws.close()
+            return
+        result = {}
+        if data["method"] == OWNER_CHECK:
+            pid = owners.pop(0) if len(owners) > 1 else owners[0]
+            result = {"processInfo": [{"type": "browser", "id": pid}]}
+        elif data["method"] == "Storage.getCookies":
+            result = {"cookies": [*TOKEN, "not a cookie"]}
+        await ws.send_json({"id": data["id"], "result": result})
 
-    monkeypatch.setattr(desktop_module, "cdp_command", cdp)
-    assert await browser.cookies() == TOKEN
-    assert [method for _, method in calls] == ["SystemInfo.getProcessInfo", "Storage.getCookies"]
-    assert {address for address, _ in calls} == {"http://127.0.0.1:9"}
-    calls.clear()
-    replies["SystemInfo.getProcessInfo"] = {"processInfo": [{"type": "browser", "id": 999}]}
-    with pytest.raises(SessionError, match="BROWSER_OWNER"):
-        await browser.cookies()
-    assert [method for _, method in calls] == ["SystemInfo.getProcessInfo"]
+    return reply
+
+
+def capture_browser(tmp_path, monkeypatch, server):
+    """ProfileChromium whose process (pid 4000) is a fake and whose CDP port is `server`."""
+    root_in_container(tmp_path, monkeypatch)
+    started = fake_programs(monkeypatch)
+    port = int(server.address.rsplit(":", 1)[1])
+    monkeypatch.setattr(desktop_module, "loopback_port", lambda: port)
+    browser = ProfileChromium({}, tmp_path / "browser" / "profile", "about:blank", capture=True)
+    return browser, started
+
+
+async def test_a_capture_run_uses_one_connection_that_proved_its_owner(
+    tmp_path, monkeypatch, killpg_calls
+):
+    async with cdp_server(chromium_answers([4000])) as server:
+        browser, _ = capture_browser(tmp_path, monkeypatch, server)
+        async with browser:
+            assert await browser.cookies() == TOKEN
+            await browser.set_cookies([{"name": "a"}])
+            await browser.open("https://kick.com/")
+            assert await browser.cookies() == TOKEN
+        await asyncio.sleep(0.05)
+        assert server.sockets[0].closed
+    assert server.versions == len(server.sockets) == 1
+    assert methods(server) == [
+        OWNER_CHECK,
+        "Browser.getVersion",
+        "Storage.getCookies",
+        "Storage.setCookies",  # never clearCookies: cf_* stay
+        "Target.createTarget",
+        "Storage.getCookies",
+    ]
+    assert server.commands[3][1] == {"cookies": [{"name": "a"}]}
+    assert server.commands[4][1] == {"url": "https://kick.com/"}
+    assert {pid for pid, _ in killpg_calls} == {4000}
+
+
+async def test_a_foreign_browser_on_the_port_is_refused_at_once(
+    tmp_path, monkeypatch, killpg_calls
+):
+    async with cdp_server(chromium_answers([999])) as server:
+        browser, started = capture_browser(tmp_path, monkeypatch, server)
+        with pytest.raises(SessionError, match="BROWSER_OWNER"):
+            await browser.__aenter__()
+    assert methods(server) == [OWNER_CHECK]
+    assert started[0].process.returncode == 0 and {pid for pid, _ in killpg_calls} == {4000}
+    assert list((tmp_path / "t").iterdir()) == []
+
+
+async def test_a_browser_that_takes_over_the_port_gets_no_command(tmp_path, monkeypatch):
+    async with cdp_server(chromium_answers([4000, 999])) as server:
+        browser, _ = capture_browser(tmp_path, monkeypatch, server)
+        async with browser:
+            with pytest.raises(SessionError, match="BROWSER_PROTOCOL"):
+                await browser.set_cookies(["crash"])
+            for call in (browser.cookies, lambda: browser.set_cookies(TOKEN)):
+                with pytest.raises(SessionError, match="BROWSER_OWNER"):
+                    await call()
+            with pytest.raises(SessionError, match="BROWSER_OWNER"):
+                await browser.open("https://kick.com/")
+    assert methods(server)[2:] == ["Storage.setCookies", *[OWNER_CHECK] * 3]
+
+
+async def test_every_run_gets_its_own_temporary_directory(tmp_path, monkeypatch):
+    root_in_container(tmp_path, monkeypatch)
+    started = fake_programs(monkeypatch)
+    profile = tmp_path / "browser" / "profile"
+    for _ in range(2):
+        async with ProfileChromium({"TMPDIR": "/elsewhere"}, profile, "https://kick.com/"):
+            environment = started[-1].options["env"]
+            (directory,) = (tmp_path / "t").iterdir()
+            assert {environment[name] for name in ("TMPDIR", "TMP", "TEMP")} == {str(directory)}
+            assert directory.stat().st_mode & 0o777 == 0o700
+            (directory / "shared-memory").write_text("x")
+            (profile / "Default").mkdir(exist_ok=True)
+            (profile / "Default" / "Cookies").write_text("kept")
+        assert list((tmp_path / "t").iterdir()) == []
+    assert (profile / "Default" / "Cookies").read_text() == "kept"
+    assert [path.name for path in profile.iterdir()] == ["Default"]
+
+
+async def test_a_failed_launch_leaves_no_temporary_directory(tmp_path, monkeypatch):
+    root_in_container(tmp_path, monkeypatch)
+    spawn = AsyncMock(side_effect=OSError("no memory"))
+    monkeypatch.setattr(desktop_module.asyncio, "create_subprocess_exec", spawn)
+    with pytest.raises(OSError):
+        await ProfileChromium({}, tmp_path / "browser" / "profile", "x").__aenter__()
+    spawn.assert_awaited_once()
+    assert list((tmp_path / "t").iterdir()) == []
 
 
 @pytest.mark.parametrize("capture", [False, True])
@@ -477,12 +815,24 @@ async def test_launch_adds_privacy_args(tmp_path, monkeypatch, capture):
     assert args.index("--x") > max(args.index(flag) for flag in PRIVACY_ARGS)
 
 
-async def test_fallback_watch_has_one_disable_features_switch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ["sign-in", "capture", "watch"])
+async def test_no_launch_repeats_a_switch(tmp_path, monkeypatch, kind):
     from src.kick.browser_watch import ARGS
 
-    args = await launched_args(tmp_path, monkeypatch, False, ARGS)
-    # Chromium honours only the last --disable-features switch.
-    assert sum(arg.startswith("--disable-features=") for arg in args) == 1
+    extra_args = ARGS if kind == "watch" else ()
+    args = await launched_args(tmp_path, monkeypatch, kind == "capture", extra_args)
+    # Chromium honours only the last of a repeated switch, --disable-features above all.
+    switches = [arg.split("=")[0] for arg in args[1:-1]]
+    assert "--disable-features" in switches and len(switches) == len(set(switches))
+    size = "400,300" if kind == "watch" else "1200,760"
+    assert f"--window-size={size}" in args
+
+
+@pytest.mark.parametrize("capture", [False, True])
+async def test_only_the_capture_browser_is_slim_by_itself(tmp_path, monkeypatch, capture):
+    args = await launched_args(tmp_path, monkeypatch, capture, ())
+    for flag in ("--mute-audio", "--disable-extensions", "--disk-cache-size=33554432"):
+        assert (flag in args) is capture
 
 
 @pytest.mark.parametrize("kind", ["desktop", "browser"])
@@ -532,10 +882,44 @@ async def test_renew_cookies_runs_headless_on_the_profile(tmp_path, monkeypatch)
     assert browser.closed and sleeps == [3]
 
 
-async def test_renew_cookies_without_token_errors(tmp_path, monkeypatch):
+@pytest.mark.parametrize("value", [None, "t", "1%7Ct%0Ax", "1%7C"])
+async def test_renew_cookies_without_a_valid_token_errors(tmp_path, monkeypatch, value):
     isolation_for_test(monkeypatch)
+    cookies = [{**TOKEN[0], "value": value}] if value else []
     with pytest.raises(SessionError, match="LOGIN_MISSING"):
-        await renew_cookies(tmp_path, browser_factory=seeded_factory([], []), settle=0)
+        await renew_cookies(tmp_path, browser_factory=seeded_factory(cookies, []), settle=0)
+
+
+async def test_renew_cookies_returns_only_kick_cookies_in_the_stored_form(tmp_path, monkeypatch):
+    isolation_for_test(monkeypatch)
+    page = [
+        {**TOKEN[0], "expires": FAR_FUTURE, "size": 14, "priority": "Medium"},
+        {"name": "id", "value": "x", "domain": ".google.com"},
+        {"name": "consent", "value": "1", "domain": "kick.com", "session": True},
+    ]
+    stored = [
+        {**TOKEN[0], "expires": FAR_FUTURE},
+        {"name": "consent", "value": "1", "domain": "kick.com"},
+    ]
+    got = await renew_cookies(tmp_path, browser_factory=seeded_factory(page, []), settle=0)
+    # both sides in the same form, or the caller would see a change the page never made
+    assert got == stored and got.before == stored
+
+
+async def test_an_expired_seed_token_keeps_its_stored_date_unless_kick_sets_one(
+    tmp_path, monkeypatch
+):
+    isolation_for_test(monkeypatch)
+    past = time.time() - 3600
+    seed = [{"name": "session_token", "value": "1|t", "domain": ".kick.com", "expires": past}]
+    for page_expires, expires in ((-1, past), (FAR_FUTURE, FAR_FUTURE)):
+        calls = []
+        page = [{**TOKEN[0], "expires": page_expires}]
+        factory = seeded_factory(page, calls)
+        got = await renew_cookies(tmp_path, seed=seed, browser_factory=factory, settle=0)
+        (token,) = calls[0][1]  # no "expires": a past one makes Chromium delete the cookie
+        assert token["value"] == "1%7Ct" and "expires" not in token
+        assert got[0]["expires"] == got.before[0]["expires"] == expires
 
 
 async def test_renew_cookies_refuses_world_readable_data_before_browser_starts(
@@ -559,10 +943,7 @@ async def test_renew_cookies_refuses_world_readable_data_before_browser_starts(
 async def test_check_ready_timeout_is_browser_start(tmp_path, monkeypatch):
     browser = ProfileChromium({}, tmp_path, "about:blank", capture=True)
     browser.process = SimpleNamespace(pid=123, returncode=None)
-    browser.address = "http://127.0.0.1:9"
-    monkeypatch.setattr(
-        desktop_module, "cdp_command", AsyncMock(side_effect=SessionError("BROWSER_START"))
-    )
+    browser.cdp.command = AsyncMock(side_effect=SessionError("BROWSER_START"))
     real_timeout, limits = asyncio.timeout, []
 
     def timeout(delay):
@@ -572,7 +953,7 @@ async def test_check_ready_timeout_is_browser_start(tmp_path, monkeypatch):
     monkeypatch.setattr(desktop_module.asyncio, "timeout", timeout)
     with pytest.raises(SessionError, match="BROWSER_START"):
         await browser.check_ready()
-    assert limits == [20]
+    assert limits == [20] and browser.cdp.command.await_args.kwargs == {"timeout": 2}
 
 
 async def test_sign_in_wait_is_limited_to_900_seconds(monkeypatch):
@@ -626,7 +1007,7 @@ async def test_renew_with_seed_sets_cookies_before_opening_kick(tmp_path, monkey
             "value": "12|ab c",
             "domain": ".kick.com",
             "path": "/x",
-            "expires": 1800000000.0,
+            "expires": FAR_FUTURE,
             "secure": True,
             "httpOnly": True,
             "sameSite": "Lax",
@@ -641,7 +1022,7 @@ async def test_renew_with_seed_sets_cookies_before_opening_kick(tmp_path, monkey
     await renew_cookies(tmp_path, seed=seed, browser_factory=factory, settle=0)
     (browser,) = factory.browsers
     assert browser.url == "about:blank" and browser.capture
-    # the profile's own token ("t", no id) is removed first, then the seed's token and the rest
+    # the profile's own token (1|t) is removed first, then the seed's token and the rest
     # each in a call of their own
     assert [kind for kind, _ in calls] == ["set", "set", "set", "open"]
     assert [(c["name"], c["value"]) for c in calls[0][1]] == [("session_token", "")]
@@ -652,7 +1033,7 @@ async def test_renew_with_seed_sets_cookies_before_opening_kick(tmp_path, monkey
         "value": "12%7Cab%20c",
         "domain": ".kick.com",
         "path": "/x",
-        "expires": 1800000000.0,
+        "expires": FAR_FUTURE,
         "secure": True,
         "httpOnly": True,
         "sameSite": "Lax",
@@ -683,6 +1064,29 @@ def seeded_names(seed):
     from src.auth.desktop import seed_cookies
 
     return [c["name"] for c in seed_cookies(seed)]
+
+
+@pytest.mark.parametrize("token_expires", [None, -1, 1.0, "past", FAR_FUTURE])
+def test_seed_never_sends_a_past_expiry(token_expires):
+    from src.auth.desktop import seed_cookies
+
+    past = time.time() - 1
+    seed = [
+        {
+            "name": "session_token",
+            "value": "1|t",
+            "domain": ".kick.com",
+            "expires": past if token_expires == "past" else token_expires,
+        },
+        {"name": "old", "value": "v", "domain": ".kick.com", "expires": past},
+        {"name": "epoch", "value": "v", "domain": ".kick.com", "expires": 1},
+        {"name": "fresh", "value": "v", "domain": ".kick.com", "expires": FAR_FUTURE},
+        {"name": "session", "value": "v", "domain": ".kick.com", "expires": -1},
+    ]
+    got = {cookie["name"]: cookie.get("expires") for cookie in seed_cookies(seed)}
+    # Chromium deletes a cookie whose expiry is past; only the token is worth another try.
+    expected = FAR_FUTURE if token_expires == FAR_FUTURE else None
+    assert got == {"session_token": expected, "fresh": FAR_FUTURE, "session": None}
 
 
 def test_seed_leaves_out_cloudflare_cookies():
@@ -944,56 +1348,74 @@ def test_seed_drops_same_site_none_without_secure():
 
 
 async def test_launch_presents_a_normal_chrome_user_agent_only_headless(tmp_path, monkeypatch):
-    agents = []
-
-    def agent(executable, environment, options):
-        agents.append(executable)
-        return "Mozilla/5.0 Chrome/158.0.0.0"
-
+    agent = AsyncMock(return_value="Mozilla/5.0 Chrome/158.0.0.0")
     monkeypatch.setattr(desktop_module, "headless_user_agent", agent)
     args = await launched_args(tmp_path, monkeypatch, True, ())
     assert args.index("--user-agent=Mozilla/5.0 Chrome/158.0.0.0") < args.index("https://kick.com/")
-    assert agents == ["chromium"]
     args = await launched_args(tmp_path, monkeypatch, False, ())
-    assert not any(a.startswith("--user-agent") for a in args) and agents == ["chromium"]
-    monkeypatch.setattr(desktop_module, "headless_user_agent", lambda *a: None)
+    assert not any(a.startswith("--user-agent") for a in args)
+    agent.assert_awaited_once()
+    assert agent.await_args.args[0] == "chromium"
+    agent.return_value = None
     args = await launched_args(tmp_path, monkeypatch, True, ())
     assert not any(a.startswith("--user-agent") for a in args)
 
 
+def version_runs(monkeypatch, *outcomes):
+    """Fake `chromium --version` runs: the bytes it prints, or what the run raises."""
+    runs, left = [], list(outcomes)
+
+    async def spawn(*argv, **options):
+        outcome = left.pop(0)
+        process = SimpleNamespace(pid=4242, returncode=None)
+        runs.append((argv, options, process))
+        if isinstance(outcome, Exception) and not isinstance(outcome, TimeoutError):
+            raise outcome
+
+        async def communicate():
+            if outcome is None:  # hangs
+                await asyncio.Event().wait()
+            if isinstance(outcome, TimeoutError):
+                raise outcome  # what wait_for raises when it never answers
+            process.returncode = 0
+            return outcome, None
+
+        async def wait():
+            process.returncode = -15
+
+        process.communicate, process.wait = communicate, wait
+        return process
+
+    monkeypatch.setattr(desktop_module.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(desktop_module, "_user_agents", {})
+    return runs
+
+
 @pytest.mark.parametrize(
-    ("result", "agent"),
+    ("output", "agent"),
     [
-        ("Chromium 158.0.7000.0 Alpine Linux\n", "158"),
-        ("Google Chrome 131.0.6778.85 \n", "131"),
-        ("Chromium 158.0.8127.36 built on Debian 12.1.0, running on Debian 12\n", "158"),
-        ("Linux 6.1.0 Chromium 159.0.1.2\n", "159"),
-        ("Linux 6.1.0\n", None),
-        ("Microsoft Edge 131.0.2903.70\n", None),
-        ("Chromium � 160.0.1.2\n", "160"),
-        ("Chromium\n", None),
-        ("", None),
+        (b"Chromium 158.0.7000.0 Alpine Linux\n", "158"),
+        (b"Google Chrome 131.0.6778.85 \n", "131"),
+        (b"Chromium 158.0.8127.36 built on Debian 12.1.0, running on Debian 12\n", "158"),
+        (b"Linux 6.1.0 Chromium 159.0.1.2\n", "159"),
+        (b"Linux 6.1.0\n", None),
+        (b"Microsoft Edge 131.0.2903.70\n", None),
+        (b"Chromium \xff 160.0.1.2\n", "160"),  # a stray byte must not raise UnicodeDecodeError
+        (b"Chromium\n", None),
+        (b"", None),
     ],
 )
-def test_headless_user_agent_reads_the_version_once(monkeypatch, result, agent):
-    runs = []
-
-    def run(argv, **kwargs):
-        runs.append((argv, kwargs))
-        if isinstance(result, Exception):
-            raise result
-        return SimpleNamespace(stdout=result, returncode=0)
-
-    monkeypatch.setattr(desktop_module.subprocess, "run", run)
-    monkeypatch.setattr(desktop_module, "_user_agents", {})
+async def test_headless_user_agent_reads_the_version_once(monkeypatch, killpg_calls, output, agent):
+    runs = version_runs(monkeypatch, output)
     options = {"user": 10001, "group": 10001, "extra_groups": []}
     for _ in range(2):
-        got = desktop_module.headless_user_agent("/usr/bin/chromium", {"PATH": "/bin"}, options)
-    assert len(runs) == 1
-    argv, kwargs = runs[0]
-    assert argv == ["/usr/bin/chromium", "--version"]
-    assert kwargs["timeout"] and kwargs["env"] == {"PATH": "/bin"} and kwargs["user"] == 10001
-    assert kwargs["errors"] == "replace"  # a stray byte must not raise UnicodeDecodeError
+        got = await desktop_module.headless_user_agent(
+            "/usr/bin/chromium", {"PATH": "/bin"}, options
+        )
+    ((argv, kwargs, _),) = runs
+    assert argv == ("/usr/bin/chromium", "--version")
+    assert kwargs["env"] == {"PATH": "/bin"} and kwargs["user"] == 10001
+    assert kwargs["start_new_session"] and killpg_calls == []  # it ended by itself
     if agent is None:
         assert got is None
     else:
@@ -1003,33 +1425,40 @@ def test_headless_user_agent_reads_the_version_once(monkeypatch, result, agent):
         )
 
 
-@pytest.mark.parametrize(
-    "error",
-    [subprocess.TimeoutExpired("chromium", 10), OSError("busy"), ValueError("embedded null")],
-)
-def test_headless_user_agent_failure_is_not_cached(monkeypatch, error):
-    runs = []
-
-    def run(argv, **kwargs):
-        runs.append(argv)
-        if len(runs) == 1:
-            raise error
-        return SimpleNamespace(stdout="Chromium 158.0.1.2\n", returncode=0)
-
-    monkeypatch.setattr(desktop_module.subprocess, "run", run)
-    monkeypatch.setattr(desktop_module, "_user_agents", {})
+@pytest.mark.parametrize("error", [TimeoutError(), OSError("busy"), ValueError("embedded null")])
+async def test_headless_user_agent_failure_is_not_cached(monkeypatch, killpg_calls, error):
+    runs = version_runs(monkeypatch, error, b"Chromium 158.0.1.2\n")
     agent = desktop_module.headless_user_agent
-    assert agent("chromium", {}, {}) is None  # the next launch asks again
-    assert "Chrome/158.0.0.0" in agent("chromium", {}, {})
-    assert "Chrome/158.0.0.0" in agent("chromium", {}, {}) and len(runs) == 2
+    assert await agent("chromium", {}, {}) is None  # the next launch asks again
+    started = isinstance(error, TimeoutError)
+    assert runs[0][2].returncode == (-15 if started else None)  # a hanging run is stopped
+    assert {pid for pid, _ in killpg_calls} == ({4242} if started else set())
+    assert "Chrome/158.0.0.0" in await agent("chromium", {}, {})
+    assert "Chrome/158.0.0.0" in await agent("chromium", {}, {}) and len(runs) == 2
+
+
+async def test_a_cancelled_launch_stops_the_version_run(tmp_path, monkeypatch, killpg_calls):
+    root_in_container(tmp_path, monkeypatch)
+    runs = version_runs(monkeypatch, None)
+    browser = ProfileChromium({}, tmp_path / "browser" / "profile", "about:blank", capture=True)
+    task = asyncio.create_task(browser.__aenter__())
+    async with asyncio.timeout(1):
+        while not runs:
+            await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    ((argv, _, process),) = runs  # the browser itself never started
+    assert argv[1:] == ("--version",) and process.returncode == -15
+    assert {pid for pid, _ in killpg_calls} == {4242} and desktop_module._user_agents == {}
+    assert list((tmp_path / "t").iterdir()) == []
 
 
 async def test_launch_never_fails_on_the_user_agent(tmp_path, monkeypatch):
-    def broken(*args):
-        raise RuntimeError("unexpected")
-
+    broken = AsyncMock(side_effect=RuntimeError("unexpected"))
     monkeypatch.setattr(desktop_module, "headless_user_agent", broken)
     args = await launched_args(tmp_path, monkeypatch, True, ())
+    broken.assert_awaited_once()
     assert args[-1] == "https://kick.com/" and not any(a.startswith("--user-agent") for a in args)
 
 
@@ -1045,30 +1474,3 @@ async def test_renew_without_seed_does_not_set_cookies(tmp_path, monkeypatch):
     calls = []
     await renew_cookies(tmp_path, browser_factory=seeded_factory(TOKEN, calls), settle=0)
     assert calls == [("open", "https://kick.com/")]
-
-
-async def test_set_cookies_and_open_check_the_owner_first(tmp_path, monkeypatch):
-    browser = ProfileChromium({}, tmp_path, "about:blank", capture=True)
-    browser.process = SimpleNamespace(pid=123)
-    browser.address = "http://127.0.0.1:9"
-    seen = []
-
-    async def cdp(address, method, params=None, **_kwargs):
-        seen.append((method, params))
-        if method == "SystemInfo.getProcessInfo":
-            return {"processInfo": [{"type": "browser", "id": 123}]}
-        return {}
-
-    monkeypatch.setattr(desktop_module, "cdp_command", cdp)
-    await browser.set_cookies([{"name": "a"}])
-    await browser.open("https://kick.com/")
-    assert seen == [
-        ("SystemInfo.getProcessInfo", None),
-        ("Storage.setCookies", {"cookies": [{"name": "a"}]}),  # never clearCookies: cf_* stay
-        ("SystemInfo.getProcessInfo", None),
-        ("Target.createTarget", {"url": "https://kick.com/"}),
-    ]
-    monkeypatch.setattr(desktop_module, "cdp_command", AsyncMock(return_value={"processInfo": []}))
-    for call in (browser.set_cookies([]), browser.open("https://kick.com/")):
-        with pytest.raises(SessionError, match="BROWSER_OWNER"):
-            await call
