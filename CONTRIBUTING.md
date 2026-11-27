@@ -11,7 +11,7 @@ uv run ruff format --check .
 uv run pytest -q
 ```
 
-The test suite needs a POSIX system (tested on Linux). It uses no network, no real Chromium and no Xvfb.
+The test suite needs a POSIX system (tested on Linux); on Windows, run it in WSL. It uses no network, no real Chromium and no Xvfb.
 
 Two helper scripts:
 
