@@ -274,9 +274,9 @@ localStorage (per viewer, wrapped in try/catch, values checked on read; `stored`
 
 ## 9. Docker and deployment
 
-Image (`Dockerfile`): `python:3.13-alpine`; apk installs chromium, xvfb, openbox, x11vnc, xdotool and tzdata; only noVNC `core/` and `vendor/` are copied from an `alpine:3` stage into `/usr/share/novnc`. Account `kdm-browser` has uid and gid 10001 (no login shell). The app itself runs as root (no `USER`), by design: `BrowserIsolation` requires root and drops the children to 10001. `/app/data`, `/app/logs`, `/app/browser` are mode 0700, and `/app/browser` is owned by 10001. Dependencies come from `uv export` of `uv.lock` (a `ghcr.io/astral-sh/uv` build stage, BuildKit `RUN --mount`, hash-checked by pip), then `pip install --no-deps .`, then pip is removed. `CMD ["python", "main.py"]`, `EXPOSE 8080`.
+Image (`Dockerfile`): `python:3.13-alpine`; apk installs chromium, xvfb, openbox, x11vnc, xdotool, tzdata and tini; only noVNC `core/` and `vendor/` are copied from an `alpine:3` stage into `/usr/share/novnc`. Account `kdm-browser` has uid and gid 10001 (no login shell). The app itself runs as root (no `USER`), by design: `BrowserIsolation` requires root and drops the children to 10001. `/app/data`, `/app/logs`, `/app/browser` are mode 0700, and `/app/browser` is owned by 10001. Dependencies come from `uv export` of `uv.lock` (a `ghcr.io/astral-sh/uv` build stage, BuildKit `RUN --mount`) and are installed with `uv pip install --require-hashes`; the project itself is not installed and pip is removed. `ENTRYPOINT` is tini, `CMD ["python", "main.py"]`, `EXPOSE 8080`.
 
-Healthcheck: exec form, `urllib.request.urlopen('http://localhost:8080/healthz', timeout=2)`; interval 30 s, timeout 3 s, start period 15 s, 3 retries. The port is hardcoded to 8080, so changing `PORT` needs a healthcheck change.
+Healthcheck: exec form, BusyBox `wget` on `http://127.0.0.1:8080/healthz` with a 2 s timeout; interval 30 s, timeout 3 s, start period 15 s, 3 retries. The port is hardcoded to 8080, so changing `PORT` needs a healthcheck change.
 
 Environment names: `PORT` (default 8080), `KDM_DATA_DIR`, `KDM_BROWSER_DIR`, `KDM_LOG_DIR` (set in the image), `PUBLIC_BASE_URL` (Host guard and expected Origin), `TZ`, plus `PYTHONUNBUFFERED`, `PYTHONDONTWRITEBYTECODE`.
 
@@ -286,7 +286,7 @@ Deployment: `docker compose up -d --build` with `docker-compose.yml`; update wit
 
 ## 10. Design decisions
 
-- curl_cffi with `impersonate="chrome"` for all Kick HTTP and websocket traffic (`KickHTTP`, `ViewerWatch`). `requests` and `urllib` are not used (the probe script and the healthcheck excepted). `X-Client-Token` is a constant from GrubDrops and may change; a 403 from the viewer token endpoint is the sign.
+- curl_cffi with `impersonate="chrome"` for all Kick HTTP and websocket traffic (`KickHTTP`, `ViewerWatch`). `requests` and `urllib` are not used (the probe script excepted). `X-Client-Token` is a constant from GrubDrops and may change; a 403 from the viewer token endpoint is the sign.
 - `KickHTTP._request` retries 429 and 5xx up to 3 attempts with 1 s and 2 s waits (`retry=False` sends once; used for the case claim). A 401 on an authenticated call raises `AuthError` at once. Network errors (`RequestException`) count as a failed attempt; anything else propagates as a bug.
 - 403 is not session expiry. It becomes `KickError` without a retry, `pick_target` re-raises 403 and 429 on the category search and on the campaign's own channels at once instead of trying every channel (an optional followed or override lookup only ends the optional lookups), and the Miner goes `idle` with a text and keeps the session. Only 401 starts a renewal (`Miner._loop`, `_handle_auth`); a 401 within `refresh_every` of the last good renewal does not renew again, it waits for the next refresh and keeps the session. After `AUTH_STREAK_MAX` (3) such 401s in a row the session is cleared (state `needs_login`, one Discord `signed_out` notice); the count resets when the claim step succeeds.
 - `KickError` messages hold only the status. The body is kept in `.body` for `connect_url` parsing and never logged. Session errors log only the exception type.
