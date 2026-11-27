@@ -1,14 +1,29 @@
 # Changelog
 
-## Unreleased
+## 2.10.0
+
+### Mining
+- A star now puts a campaign before every other game, also with "Ending soonest first". Before, it only counted between campaigns of the same game. Campaigns that must start now to finish still go first, and campaigns that cannot finish still go last.
+- The at-risk message now advises to star the campaign, or to disable the campaign in the way when that one is starred.
+- A claim or a case opening can no longer go out twice when Kick closes a connection without an answer. The HTTP library repeated such a request by itself on a reused connection, so these requests now get a new one.
 
 ### Dashboard
+- The Mining queue shows the whole order, five rows first. Each row says why a campaign waits, shows the next reward with one bar for all rewards and the time left, and its name opens the campaign in Inventory. The star can be set in the row.
+- Channels shows one state per channel, without pictures and icons.
+- Starting soon moved into the queue card. It warns when a sponsor account still has to be linked or a campaign is too short for its rewards.
+- On a phone the queue comes before Channels and Log, and those two fold behind their headings. The browser remembers what you opened.
 - Show preview on the Main card plays the watched channel, muted, in your browser with Kick's own player, also during idle watch. Nothing is loaded from Kick's player before you press the button. The preview follows a channel change and closes when you leave Main, hide the tab, stop or pause mining, or press Close preview. It starts muted and has no fullscreen, because Kick's player turns its sound on when it leaves fullscreen. The miner does not use the preview. Not known: whether it counts as watch time, or changes how Kick counts the miner's, in a browser that is signed in to Kick.
 - The page may now show frames from `https://player.kick.com` (`frame-src` in the Content Security Policy), and from nowhere else.
 
 ### Deployment
 - The image is also built for linux/arm64. CI starts the arm64 container and waits until it is healthy; mining on arm64 has not been tried.
 - A release image is published only after lint, tests and a container start pass.
+- opentelemetry-api, which FastAPI needs, is updated to 1.46.2 for [GHSA-mf5v-w3w3-f6cg](https://github.com/advisories/GHSA-mf5v-w3w3-f6cg).
+- `docker-compose.yml` has a commented line for `ALLOWED_HOSTS` and one for `PUBLIC_BASE_URL`, with a correct note on when you need them.
+
+### Documentation
+- The README is down to installing, signing in and solving problems. How the miner decides, the dashboard pages and the features moved to [docs/guide.md](docs/guide.md).
+- New in the README: what the miner stores and sends, and what to do when you forgot the dashboard password.
 
 ## 2.9.0
 
