@@ -240,6 +240,13 @@ body { padding-bottom: var(--notice-room, 0px); }
 #now-more details ul { list-style: none; padding: 8px 0 0; display: grid; gap: 4px; overflow-wrap: anywhere; }
 #now-more .hero-watch { padding-top: 8px; }
 
+/* The Kick player turns its sound on when the frame shrinks past 768 px, so it stays at 480 px at most. */
+.preview { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px 12px; margin-top: 16px; }
+.preview .muted { font-size: .875rem; }
+#preview-slot { grid-column: 1 / -1; max-width: 480px; }
+#preview-slot:empty { display: none; }
+#preview-slot iframe { display: block; width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: 12px; }
+
 /* Campaigns that wait for the owner: the link is 44 px high, so its margins are smaller than the gap you see. */
 .need { margin: 8px 0 -10px; font-weight: 600; }
 .need:empty { display: none; }

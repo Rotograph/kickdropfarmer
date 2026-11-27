@@ -463,6 +463,12 @@ class TestDashboardAuth:
         assert response.headers["x-content-type-options"] == "nosniff"
         assert "default-src 'self'" in response.headers["content-security-policy"]
 
+    def test_csp_allows_frames_from_the_kick_player_only(self, client):
+        assert client.get("/").headers["content-security-policy"] == (
+            "default-src 'self'; img-src 'self' https: data:; object-src 'none'; base-uri 'none'; "
+            "frame-ancestors 'none'; form-action 'self'; frame-src https://player.kick.com"
+        )
+
     def test_static_files_are_not_sniffed_or_framed(self, client):
         h = client.get("/static/app.js").headers
         assert h["x-content-type-options"] == "nosniff"

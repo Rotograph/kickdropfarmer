@@ -33,6 +33,8 @@ const openRewards = new Set();  // campaign ids whose long reward list is expand
 const openChannels = new Set();  // campaign ids whose Channel form is expanded
 let skipOpen = false;  // survives card rebuilds, so the skip list stays open while the user reads it
 let detailsOpen = false;  // same for "Channel details and actions"
+let previewOpen = false;  // not stored: every visit starts without the Kick player
+let previewSlug = '';  // the watched channel, '' when there is none
 const NB = '\u00a0';  // keeps a number and its unit on one line
 const FINISH_GRACE_MS = 5 * 60000;  // same grace as FINISH_GRACE in src/selection.py
 const LOG_LEVELS = ['all', 'info', 'warn', 'error'];
@@ -574,6 +576,29 @@ function renderMore(v) {
     });
 }
 
+// The preview sits outside what fill() rebuilds: a frame reloads when it is inserted again.
+function syncPreview(slug = previewSlug) {
+    previewSlug = slug;
+    const box = $('preview'), slot = $('preview-slot'), button = $('preview-toggle');
+    if (!slug && box.contains(document.activeElement)) $('content').focus({ preventScroll: true });
+    box.hidden = !slug;
+    button.textContent = previewOpen ? 'Close preview' : 'Show preview';
+    const src = previewOpen && slug ? `https://player.kick.com/${encodeURIComponent(slug)}?muted=true&autoplay=true` : '';
+    if ((slot.firstElementChild?.getAttribute('src') ?? '') === src) return;
+    if (slot.contains(document.activeElement)) button.focus({ preventScroll: true });  // the focus was in the frame that goes
+    // A new node, not a new src: changing src adds a browser history entry. The player refuses without
+    // allow-same-origin. No fullscreen: leaving it shrinks the frame past 768 px, and then the player turns its sound on.
+    slot.replaceChildren(...(src ? [el('iframe', null, { src, sandbox: 'allow-scripts allow-same-origin', allow: 'autoplay', title: `Kick player: ${slug}` })] : []));
+}
+function closePreview() {
+    previewOpen = false;
+    syncPreview();
+}
+$('preview-toggle').addEventListener('click', () => {
+    previewOpen = !previewOpen;
+    syncPreview();
+});
+
 function renderNow(v = verdict()) {
     const { miner, target, campaigns } = current;
     $('now').dataset.mode = v.kind;
@@ -581,6 +606,8 @@ function renderNow(v = verdict()) {
     renderNeed();
     const head = v, keep = kept('now-body');
     v = v.base ?? v;
+    if (['stopped', 'paused', 'login'].includes(v.kind)) previewOpen = false;  // after a stop it waits for a new press
+    syncPreview(('need' in v ? target?.channel : miner.idle_channel) || '');  // same rule as renderHealth
     const camp = campaigns.find(c => c.id === target?.campaign_id);
     const alt = v.kind === 'late' || (v.kind === 'stall' && v.late) ? stillFinishes(target) : null;
     const upcoming = v.kind === 'idle' || v.kind === 'checking' ? nextCampaign() : null;
@@ -2051,6 +2078,7 @@ addChannel('idle', MAX_IDLE, ' is already ranked.');
 // Hash routing: #main (also #dashboard), #inventory, #history, #settings, #help. Unknown hashes keep the page.
 function showPage(name, focus) {
     if (name === page) return;
+    if (name !== 'main') closePreview();
     page = name;
     for (const id of PAGES) {
         $('page-' + id).hidden = id !== name;
@@ -2190,7 +2218,7 @@ const firstLoad = setTimeout(() => {
 // connection is opened again: that shows "Reconnecting" now, and the server sends the state when it is back.
 let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { hiddenAt = Date.now(); return; }
+    if (document.hidden) { hiddenAt = Date.now(); closePreview(); return; }
     if (!current) return;
     if (dirtyWhileHidden) render(current);
     if (lost || Date.now() - hiddenAt < 5000) return;  // too short for the connection to have died

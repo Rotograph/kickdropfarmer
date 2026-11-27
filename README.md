@@ -168,7 +168,7 @@ The Main page shows what the miner is doing now.
 
 | Part | What it shows |
 |------|---------------|
-| Main card | A first sentence that says whether the miner is earning and, if not, why (the card border has the same colour as the header pill). Then the reward, its progress, the clock time it should be done, and facts: the channel watched, the daily case with the other open cases under it, the last claim with the number of warnings and errors in the last hour of the log, and a rejected Discord webhook. While nothing is mined it also names the next campaign that starts. |
+| Main card | A first sentence that says whether the miner is earning and, if not, why (the card border has the same colour as the header pill). Then the reward, its progress, the clock time it should be done, and facts: the channel watched, the daily case with the other open cases under it, the last claim with the number of warnings and errors in the last hour of the log, and a rejected Discord webhook. While nothing is mined it also names the next campaign that starts. Show preview plays the watched channel, muted, in your browser with Kick's player. The miner does not use it. Nothing is loaded from player.kick.com before you press the button. The preview closes when you leave Main, hide the tab, or stop or pause mining; between two channels it waits and then shows the next one. |
 | "2 campaigns need you" | Only when a campaign waits for something you have to do (see [Which campaign comes first](#which-campaign-comes-first)). The link opens Inventory with those campaigns. |
 | Channels panel | The live channels of the current campaign. |
 | Mining queue | The campaigns in the order the miner works through them. Watching marks the one being mined, Will not finish marks one whose next reward cannot finish, Ends soon one that is mined ahead of a higher campaign because of its end date, and At risk one that will not reach all its wanted rewards in time. |
@@ -346,6 +346,7 @@ Settings and the session survive, because they live in the mounted folders.
 
 Not confirmed against real Kick:
 
+- Whether the stream preview counts as watch time, or changes how Kick counts the miner's, when the browser it plays in is signed in to Kick.
 - Whether Kick extends a session while it is in use.
 - Whether a viewer connection earns channel points, and the shape of the balance reply (`kick.com/api/v2/channels/<channel>/points`).
 - Whether Kick's follow list carries a live flag per channel.

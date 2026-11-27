@@ -52,6 +52,11 @@
             <section id="now" class="card" aria-label="Current activity" data-mode="loading">
                 <div id="now-body"><div class="skeleton tall" aria-hidden="true"></div></div>
                 <div id="now-need" class="need"></div>
+                <div id="preview" class="preview" hidden>
+                    <button id="preview-toggle" type="button" class="secondary">Show preview</button>
+                    <span class="muted">Plays in your browser. The miner does not use it.</span>
+                    <div id="preview-slot"></div>
+                </div>
                 <dl id="health" class="facts"></dl>
                 <div id="now-more"></div>
             </section>
@@ -372,7 +377,7 @@
                 <h3 id="help-states">What the dashboard shows</h3>
                 <dl class="defs">
                     <dt>Watching</dt>
-                    <dd>The miner is watching one live channel for a reward. The first sentence of the Main card says whether it is earning, and the card border and the status pill in the header have the same colour: green for Earning and Claim pending, amber for Will not finish in time, No progress, Campaign ended, Paused, Stopped and Kick error, retrying, red for Signed out, grey for Checking campaigns and Nothing to mine right now. Below it the card shows the reward, its progress, the time it should be done around and a few facts about the channel, the cases and the last claim. Channel details and actions holds the stream title, channel points, watch path, Block channel and the thumbnail.</dd>
+                    <dd>The miner is watching one live channel for a reward. The first sentence of the Main card says whether it is earning, and the card border and the status pill in the header have the same colour: green for Earning and Claim pending, amber for Will not finish in time, No progress, Campaign ended, Paused, Stopped and Kick error, retrying, red for Signed out, grey for Checking campaigns and Nothing to mine right now. Below it the card shows the reward, its progress, the time it should be done around and a few facts about the channel, the cases and the last claim. Channel details and actions holds the stream title, channel points, watch path, Block channel and the thumbnail. Show preview plays the watched channel, muted, in your browser, also during idle watch. The miner does not use the preview. The preview closes when you leave Main, hide the tab, or stop or pause mining.</dd>
                     <dt>Idle</dt>
                     <dd>No campaign is being watched. The reason is shown: no live channel for any switched-on campaign, or Kick did not answer and the miner retries. A campaign that was passed over says why: no live channel, its live channels are on cooldown, the channel lookup failed, or a channel you follow (or your channel pick) is live in another campaign. While the miner asks Kick for the campaign list the card reads Checking campaigns. When it has no target it reads Nothing to mine right now (amber Kick error, retrying when Kick did not answer) and shows the next campaign that starts. With Idle watch on, the Watching meanwhile fact names the channel the miner keeps a viewer connection on.</dd>
                     <dt>No progress for N min</dt>

@@ -204,7 +204,7 @@ Request checks (`AuthMiddleware.__call__`, in order, over HTTP and websocket):
 
 Public paths (`AuthMiddleware.PUBLIC`): `/login`, `/healthz`, `/status.json`, `/api/auth/status`, `/api/auth/login`, `/static/auth.js`, `/static/styles.css`, `/static/favicon.svg`. All other static files, including `app.js`, `login.js`, vendor and noVNC, need a session. `/status.json` (`src/web/diagnostics.py:public_status`) holds only state flags and times: `state`, `mining_enabled`, `paused`, `signed_in`, `last_refresh`, `last_claim_at`, `version`, `uptime_seconds`. The Host check still applies to it.
 
-Response headers (`private_send`): outside `/static/`: `Cache-Control: no-store`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, `X-Content-Type-Options: nosniff` and the CSP `default-src 'self'; img-src 'self' https: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`. Under `/static/`: `Cache-Control: no-cache`, nosniff, DENY and `frame-ancestors 'none'` only (a full CSP on module files would break noVNC). The 422 handler returns `invalid_request` without echoing the input (it could be a password).
+Response headers (`private_send`): outside `/static/`: `Cache-Control: no-store`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, `X-Content-Type-Options: nosniff` and the CSP `default-src 'self'; img-src 'self' https: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; frame-src https://player.kick.com`. Under `/static/`: `Cache-Control: no-cache`, nosniff, DENY and `frame-ancestors 'none'` only (a full CSP on module files would break noVNC). The 422 handler returns `invalid_request` without echoing the input (it could be a password).
 
 Main routes (`src/web/app.py` and `AuthAPI.__init__` in `src/web/auth.py`; the settings, Discord and helper routes are in `src/web/app.py`):
 
@@ -251,6 +251,8 @@ Data flow: `GET /api/state` once, then `state` events from Socket.IO call `rende
 
 Lost connection: `disconnect` or `connect_error` sets `lost` to `reconnecting`, after 5 s to `offline`; only the next `state` event ends it (`connect` alone brings no data). `verdict()` then wraps the verdict of the last state (`base`) in the kinds `reconnecting` and `offline`, the sections on Main keep what they show (`kept`), and `body.stale` takes the colours away on Main and Inventory.
 
+Stream preview (`#preview`, `syncPreview` in `app.js`): a static block in the Main card, outside everything `fill()` rebuilds, because a frame reloads when it is inserted again. The frame (`player.kick.com/<slug>`, muted, sandbox `allow-scripts allow-same-origin`, without which the player refuses) exists only after `Show preview` is pressed. A channel change replaces the node (a new `src` would add browser history). Without a watched channel the block hides and stays open. Leaving Main, hiding the tab, a stop, a pause or a sign-out closes it. The player turns its sound on when the frame shrinks past 768 px, so the frame is at most 480 px wide and may not go fullscreen. The page sends no referrer, but in Chromium and Safari the player can read the dashboard's origin (`location.ancestorOrigins`).
+
 Notice bar (`.notices`): `showError(text, action, control)` holds one error until Close or until `clearError(action)` with the same action (`actionOf`: the request path plus the fields sent, or the changed item or setting where a list or the mining settings are sent whole); `notify(text, stay)` holds the last confirmation for 5 s. Nothing else writes to `#error` and `#action-status`.
 
 The `fetch` wrapper in `auth.js` adds `X-KDM-Request: 1` to every same-origin non-GET request and redirects to `/login` on a 401 outside `/api/auth/`. A new mutating call must go through `fetch` in a page that loads `auth.js`, or the middleware answers 403.
@@ -259,7 +261,8 @@ Strict CSP consequences (`default-src 'self'`, no `script-src` exception):
 - no inline scripts, inline event handlers or `javascript:` URLs; new code goes into a file under `web/static/` that is loaded with `<script src>`. A new static file other than the three public ones needs a login, which is correct for dashboard code;
 - DOM is built with `el(tag, text, attrs)`, which uses `textContent` and `setAttribute`, never `innerHTML`; Kick strings are untrusted;
 - `safeUrl(value)` accepts only absolute `http:` or `https:` URLs for links and images; images load from Kick's CDN under `img-src https:`;
-- connections stay same-origin (`connect-src` falls back to `default-src`).
+- connections stay same-origin (`connect-src` falls back to `default-src`);
+- the only frame allowed is the Kick player (`frame-src https://player.kick.com`).
 
 localStorage (per viewer, wrapped in try/catch, values checked on read; `stored`/`remember` in `app.js`):
 

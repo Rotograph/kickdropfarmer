@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Dashboard
+- Show preview on the Main card plays the watched channel, muted, in your browser with Kick's own player, also during idle watch. Nothing is loaded from Kick's player before you press the button. The preview follows a channel change and closes when you leave Main, hide the tab, stop or pause mining, or press Close preview. It starts muted and has no fullscreen, because Kick's player turns its sound on when it leaves fullscreen. The miner does not use the preview. Not known: whether it counts as watch time, or changes how Kick counts the miner's, in a browser that is signed in to Kick.
+- The page may now show frames from `https://player.kick.com` (`frame-src` in the Content Security Policy), and from nowhere else.
+
 ## 2.9.0
 
 ### Mining

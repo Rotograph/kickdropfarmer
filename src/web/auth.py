@@ -48,9 +48,10 @@ VERSION = read_version(ROOT / "pyproject.toml")
 WEB_DIR = ROOT / "web"
 # Dashboard assets are all same-origin (scripts, styles, Socket.IO, noVNC under /static);
 # campaign images come from Kick's CDN over https, noVNC cursors use data: URLs.
+# The only frame is Kick's player, for the stream preview.
 CSP = (
     b"default-src 'self'; img-src 'self' https: data:; object-src 'none'; base-uri 'none'; "
-    b"frame-ancestors 'none'; form-action 'self'"
+    b"frame-ancestors 'none'; form-action 'self'; frame-src https://player.kick.com"
 )
 AUTH_TEXT = {
     "title": "Dashboard password",
