@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Rotograph/kickdropfarmer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Rotograph/kickdropfarmer/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/Rotograph/kickdropfarmer)](https://github.com/Rotograph/kickdropfarmer/releases/latest)
-[![License: MIT](https://img.shields.io/github/license/Rotograph/kickdropfarmer)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-orange)](LICENSE)
 
 Kick drops are in-game rewards you get for watching streams of a game on [Kick.com](https://kick.com). KickDropFarmer earns them for you. It runs in Docker on a machine that stays on, watches a channel that counts, claims each reward when it unlocks and moves on to the next campaign. You follow and steer it in a web dashboard.
 
@@ -185,4 +185,6 @@ The licenses of the ported and bundled code are in [THIRD_PARTY_NOTICES.md](THIR
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+[MITNC-1.0](LICENSE): MIT terms with one exclusion, Anthropic gets no license. The exclusion must stay in every copy and derivative work, and a licensee may not knowingly pass the code on to Anthropic. Working on it with your own tools for your own purposes stays allowed (Section 2(c)). It is source-available, not open source by the OSI definition.
+
+Versions up to 2.10.0 were released under MIT and stay available under MIT. The code ported from rangermix/TwitchDropsMiner (files with a `Ported from` header) and the bundled Socket.IO client also stay under MIT, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

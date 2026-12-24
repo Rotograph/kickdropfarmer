@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### License
+- New versions use [MITNC-1.0](LICENSE) instead of MIT: MIT terms for everyone except Anthropic, which gets no license. Versions up to 2.10.0 stay available under MIT, and so do the ported TwitchDropsMiner code and Socket.IO.
+
 ## 2.10.0
 
 ### Mining
