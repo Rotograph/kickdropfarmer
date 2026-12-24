@@ -185,6 +185,6 @@ The licenses of the ported and bundled code are in [THIRD_PARTY_NOTICES.md](THIR
 
 ## License
 
-[MITNC-1.0](LICENSE): MIT terms with one exclusion, Anthropic gets no license. The exclusion must stay in every copy and derivative work, and a licensee may not knowingly pass the code on to Anthropic. Working on it with your own tools for your own purposes stays allowed (Section 2(c)). It is source-available, not open source by the OSI definition.
+[MITNC-1.0](LICENSE): MIT terms with one exclusion, Anthropic gets no license. The exclusion must stay in every copy and derivative work, and a licensee may not sublicense, transfer, sell or knowingly provide the code to Anthropic. Working on it with your own tools for your own purposes stays allowed (Section 2(c)). It is source-available, not open source by the OSI definition.
 
-Versions up to 2.10.0 were released under MIT and stay available under MIT. The code ported from rangermix/TwitchDropsMiner (files with a `Ported from` header) and the bundled Socket.IO client also stay under MIT, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Versions up to 2.10.0 were released under MIT and stay available under MIT. The parts taken from rangermix/TwitchDropsMiner (in files with a `Ported from` header) and the bundled Socket.IO client also stay under MIT, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). This project's own changes to those files are under MITNC-1.0.
