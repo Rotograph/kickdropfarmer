@@ -136,6 +136,15 @@ def test_parse_campaigns_garbage():
     assert parse_campaigns({"data": [1, None, {"id": "x"}]})[0].name == "Unknown campaign"
 
 
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_campaign_listed_twice_is_one_campaign(order):
+    # The pick took one row and every check by id found the other, so the loop never waited.
+    ended = {"id": "x", "status": "expired"}
+    running = {"id": "x", "status": "active", "rewards": [{"id": "r", "required_units": 5}]}
+    [campaign] = parse_campaigns({"data": [ended, running][::order]})
+    assert campaign.status == "active" and campaign.rewards
+
+
 def test_apply_progress():
     campaigns = parse_campaigns(load("campaigns.json"))
     apply_progress(campaigns, load("progress.json"))
@@ -266,6 +275,9 @@ def test_ends_at_parsed_as_utc():
 
 def test_time_without_offset_is_utc():
     assert _time("2026-10-23T00:00:00") == datetime(2026, 10, 23, tzinfo=UTC)
+    # Discord and the log print it with "UTC" behind it, so an offset must not survive
+    assert f"{_time('2026-10-16T01:00:00+02:00'):%Y-%m-%d %H:%M}" == "2026-10-15 23:00"
+    assert _time("9999-12-31T23:59:59-05:00") is None and _time("0001-01-01T00:00:00+05:00") is None
 
 
 def test_absolute_reward_image_urls():

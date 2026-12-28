@@ -1,6 +1,6 @@
 from bisect import bisect_right, insort
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Set
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
@@ -14,6 +14,9 @@ FAILED_COOLDOWN = 600  # seconds a failed channel is skipped
 FOLLOWED_EXTRA = 10  # followed channels outside the category results that get a lookup
 STACK_EXTRA = 3  # channels of other campaigns' lists outside the category results that get one
 REFUSED = {403, 429}  # statuses that end a pick instead of skipping one channel
+# our choice: seconds after its own refusal that a channel or search Kick keeps refusing rests on
+# with the others
+REST_TOGETHER = 3 * FAILED_COOLDOWN
 # Absorbs progress up to a poll or two old at a pick.
 # can_finish and finish_info share it, so the queue, the card and Discord agree.
 FINISH_GRACE = timedelta(minutes=5)
@@ -55,8 +58,10 @@ def _wanted(r: Reward, ignored: frozenset[str] | set[str]) -> bool:
 def next_reward(
     campaign: Campaign, ignored: frozenset[str] | set[str] = frozenset()
 ) -> Reward | None:
-    """`ignored` holds lowercased reward names."""
-    return next((r for r in campaign.rewards if _wanted(r, ignored)), None)
+    """`ignored` holds lowercased reward names. The wanted reward with the fewest minutes: Kick
+    lists rewards in any order, and the first of equal ones is taken."""
+    wanted = (r for r in campaign.rewards if _wanted(r, ignored))
+    return min(wanted, key=lambda r: r.required_units, default=None)
 
 
 def campaign_room(campaign: Campaign, now: datetime) -> float:
@@ -166,6 +171,24 @@ def skip_code(reason: str) -> str:
     if reason.startswith("its channels are live, but not in "):
         return "other_category"
     return _SKIP_CODES.get(reason, "")
+
+
+def stuck_cause(reason: str, *, watched: bool, rests: bool, answered: bool) -> str:
+    """What keeps a campaign from earning after a pick, if the owner or a repair can change it:
+    "link", "refused", "credit" (watching brings no minutes) or "search"; else "".
+    `reason`: its skip text of the pick. `watched`: it is the target. `rests`: the channel last
+    watched for it is on cooldown, so nobody looked whether that one is live. `answered`: Kick
+    answered for one of its own channels, so a failed lookup of another is not the reason."""
+    code = skip_code(reason)
+    if code in ("link", "refused"):
+        return code
+    if watched or code == "uncredited":
+        return "credit"
+    if rests and code in ("no_live_channel", "other_category", "cooldown", "lookup_failed"):
+        return "credit"
+    if code in ("cooldown", "search_refused") or (code == "lookup_failed" and not answered):
+        return "search"
+    return ""
 
 
 def needs(
@@ -549,10 +572,16 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
     ranking: Ranking | None = None,
     infos: dict[str, ChannelInfo | None] | None = None,
     listings: dict[int | None, list[LiveChannel]] | None = None,
+    stalled: Set[tuple[str, str]] = frozenset(),
+    refusals: dict[str, tuple[float, int]] | None = None,
 ) -> Target | None:
     """`offline`: lowercased follows Kick flags offline. They start no follow scan and cost no
     lookup as extras or in the scan of a channel list, unless picked; `followed` keeps its
     meaning.
+
+    `stalled`: (campaign id, lower-case slug) pairs that earned nothing while another channel did.
+    Such a channel is tried after all others of that campaign, and a pass does not leave another
+    channel for it in any campaign, unless it is the owner's pick or being watched.
 
     `skipped` receives a short reason per campaign that was tried without a target.
 
@@ -565,7 +594,10 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
     For a pass with several picks: `ranking` is its `ranked()` result, used as it is (arguments
     that only `ranked` reads, such as `held`, then do nothing). `infos` (lower-case slug -> lookup;
     None when it failed, the last known state for the watched channel) and `listings` (category
-    id -> search result) are read and filled, so nothing is asked twice."""
+    id -> search result) are read and filled, so nothing is asked twice.
+
+    `refusals`: lower-case slug or "category:", "list:" key -> (time of its last refusal, how
+    many in a row); kept by the caller between picks, an answer of Kick drops the key."""
     extras_refused = False  # Kick refused an optional lookup: no more of those in this pick
     if ranking is None:
         ranking = ranked(
@@ -588,6 +620,7 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
         skipped.update(ranking.skipped)
     infos = {} if infos is None else infos
     listings = {} if listings is None else listings
+    refusals = {} if refusals is None else refusals
     # Limit: a lower-case copy with the latest of each, because the miner still writes and reads
     # some keys in Kick's spelling; use `failed` itself once it lowers them all.
     cooldowns = {k.lower(): at for k, at in sorted(failed.items(), key=lambda item: item[1])}
@@ -596,10 +629,25 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
         return is_cooling(cooldowns, key, clock)
 
     def cool(key: str) -> None:
-        failed[key.lower()] = cooldowns[key.lower()] = clock
+        key = key.lower()
+        failed[key] = cooldowns[key] = clock
+        refusals[key] = clock, refusals.get(key, (clock, 0))[1] + 1
+
+    def rest_on() -> None:
+        """What Kick refused twice in a row or more starts its rest again. Each pass ends at a
+        refusal, so a few refused channels or searches in turn would keep it from all the others.
+        Not what rests after a stall or after one refusal, and not for longer than REST_TOGETHER
+        after its own refusal: other refusals must not keep a channel from the try that shows
+        Kick answers for it again."""
+        for key in [k for k in cooldowns if cooling(k)]:
+            at, in_a_row = refusals.get(key, (clock, 0))
+            if in_a_row > 1 and clock - at < REST_TOGETHER:
+                failed[key] = cooldowns[key] = clock
 
     fav = {f.lower() for f in followed}
-    live_fav = fav.difference(blocked, offline)  # the follows that are worth a request
+    # follows the scan does not take: they stalled lately, the watched channel excepted
+    idle = {slug for _, slug in stalled} - ({current.channel.slug.lower()} if current else set())
+    live_fav = fav.difference(blocked, offline, idle)  # the follows that are worth a request
     picks = {cid: slug.lower() for cid, slug in overrides.items() if slug}
     tiers = {c.id: can_finish(c, now, ignored) for c in ordered}
     # per game and tier: how many campaigns list a channel
@@ -620,7 +668,7 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
     def worth_scanning(later: list[Campaign], tier: bool) -> bool:
         """Whether a follow, or the owner's pick for a later campaign of the tier, may be live."""
         # a follow flagged offline counts when this pick saw it live
-        return any(map(findable, live_fav | (fav & infos.keys()))) or any(
+        return any(map(findable, live_fav | (fav & infos.keys()) - idle)) or any(
             c.id in picks
             and tiers[c.id] == tier
             and c.id in ranking.follow_ok
@@ -673,11 +721,13 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
             else:
                 listing = await api.live_in_category(campaign.category_id)
                 listings[campaign.category_id] = listing
+                refusals.pop(ckey, None)
             slugs = [running] if keeps_watch else campaign.channels
             slugs = slugs or [c.slug for c in listing]
         except KickError as error:
             if error.status in REFUSED:
                 cool(ckey)  # the next pass skips this campaign instead of asking again
+                rest_on()
                 if fallback is not None and current is None:
                     return fallback
                 if skipped is not None and not scan:
@@ -698,8 +748,18 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
             stack=stacks[campaign.category_id, tier],
             fav=fav,
         )
+        last = {
+            s
+            for s in candidates
+            if (campaign.id, s.lower()) in stalled and s != running and s.lower() != pick
+        }
+        candidates.sort(key=last.__contains__)  # stable: the order within both parts stays
         if scan:
-            candidates = [s for s in candidates if s.lower() in fav or s.lower() == pick]
+            candidates = [
+                s
+                for s in candidates
+                if s.lower() == pick or (s.lower() in fav and s.lower() not in idle)
+            ]
         for slug in candidates:
             key = slug.lower()
             # a followed extra or an override outside the list; the watched channel is neither
@@ -711,14 +771,18 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
             if key not in infos:
                 try:
                     infos[key] = await api.channel(slug)
+                    refusals.pop(key, None)
+                    if campaign.channels and not optional:
+                        refusals.pop(ckey.lower(), None)
                 except KickError as error:
                     if (
                         current is not None
                         and key == current.channel.slug.lower()
-                        and (error.status in REFUSED or error.status == 0 or error.status >= 500)
+                        and (error.status in REFUSED or not 400 <= error.status < 500)
                     ):
-                        # A refusal, server or network error (status 0) on the watched channel,
-                        # in any campaign since infos is shared: no cooldown, the viewer still
+                        # A refusal, a server or network error (status 0) or a page instead of
+                        # JSON (200) on the watched channel, in any campaign since infos is
+                        # shared: no cooldown, the viewer still
                         # runs on it. Any campaign whose category the stream is in can take this
                         # info, as a successful lookup would. A 4xx is about the channel itself.
                         infos[key] = current.channel
@@ -726,6 +790,7 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
                         if error.status in REFUSED:
                             cool(slug)  # the next pass tries another channel
                             if not optional:
+                                rest_on()
                                 if (
                                     campaign.channels
                                     and not scan
@@ -757,7 +822,7 @@ async def pick_target(  # noqa: C901, PLR0912, PLR0915, PLR0917
                     )
                 if (
                     scan
-                    or key in fav
+                    or (key in fav and slug not in last)
                     or picked
                     or campaign.id in preferred
                     or campaign.id in ranking.urgent

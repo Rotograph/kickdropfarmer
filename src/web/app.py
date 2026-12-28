@@ -217,6 +217,9 @@ class Assets(StaticFiles):
     def file_response(self, full_path, stat_result, scope, status_code=200):
         response = super().file_response(full_path, stat_result, scope, status_code)
         response.headers["Cache-Control"] = self.cache_control(scope)
+        # The Python of the image does not know this type.
+        if str(full_path).endswith(".woff2"):
+            response.headers["Content-Type"] = "font/woff2"
         return response
 
 
@@ -318,7 +321,8 @@ def create_app(  # noqa: C901, PLR0915
     viewers = 0
     running: set[str] = set()  # for limited(): what runs now, and when each last started
     last_start: dict[str, float] = {}
-    helper: tuple[bytes, float] | None = None  # sha256 of the code, monotonic expiry
+    # sha256 of the code, monotonic expiry, hash of the password it was made under
+    helper: tuple[bytes, float, str] | None = None
     helper_issued = 0  # codes made so far: a 503 puts a code back only if none came after it
 
     async def push():
@@ -566,7 +570,8 @@ def create_app(  # noqa: C901, PLR0915
         need_password()
         nonlocal helper, helper_issued
         code = "".join(secrets.choice(HELPER_ALPHABET) for _ in range(8))
-        helper = (hashlib.sha256(code.encode()).digest(), time.monotonic() + HELPER_LIFE)
+        digest = hashlib.sha256(code.encode()).digest()
+        helper = (digest, time.monotonic() + HELPER_LIFE, auth.password_hash)
         helper_issued += 1
         return {"code": f"{code[:4]}-{code[4:]}", "expires_in": HELPER_LIFE}
 
@@ -582,6 +587,7 @@ def create_app(  # noqa: C901, PLR0915
         if (
             helper is None
             or time.monotonic() > helper[1]
+            or auth.password_hash != helper[2]  # changed or removed since: the code is revoked too
             or not hmac.compare_digest(sent, helper[0])
         ):
             raise HTTPException(401, "helper_code_invalid")

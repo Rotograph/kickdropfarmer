@@ -403,6 +403,15 @@ async def test_a_reply_is_read_as_utf8_from_its_bytes():
     await http.close()
 
 
+async def test_a_name_cut_inside_an_emoji_costs_one_character():
+    # Legal JSON, but UTF-8 cannot carry half a pair: the pages and files that show it would fail.
+    http, _ = client(
+        [FakeResponse(200, r'{"cut": "Gift \uD83c", "whole": "\ud83c\udf81 caf\u00e9"}')]
+    )
+    got = await http.get_json("https://x")
+    assert got == {"cut": "Gift ?", "whole": "\N{WRAPPED PRESENT} caf\u00e9"}
+
+
 async def test_retry_after_pauses_parallel_requests_too():
     http, _, sleeps = recording_client([busy("6"), FakeResponse(200, {}), FakeResponse(200, {})])
     await http.get_json("https://x")

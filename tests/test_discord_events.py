@@ -8,7 +8,7 @@ from src.kick.api import ClaimResult
 from src.kick.http import KickError
 from src.kick.models import CaseReward, ChannelInfo, LiveChannel, Reward
 from tests.test_discord import FakeSession
-from tests.test_miner import FakeAPI, build, camp, running, until, with_cases
+from tests.test_miner import FakeAPI, build, camp, frozen_clock, running, until, with_cases
 
 
 URL = "https://discord.com/api/webhooks/1/abcdEFGH1234abcdEFGH1234"
@@ -51,6 +51,18 @@ async def test_claimed_sends_once_laid_out_like_twitchdropsminer(tmp_path):
         ("Reward", "R", True),
     ]
     assert embed["image"] == {"url": "https://ext.cdn.kick.com/r.png"} and "thumbnail" not in embed
+
+
+async def test_claimed_counts_the_drops_by_their_minutes(tmp_path):
+    # Kick lists rewards in any order; the one of 60 minutes comes first, whatever its place.
+    rewards = [Reward("c1-b", "Big", "", 120), Reward("c1-s", "Small", "", 60)]
+    api = FakeAPI([camp("c1", rewards=rewards)])
+    api.progress_minutes = {"c1-s": 1.0}
+    miner = wired(tmp_path, api)
+    async with running(miner):
+        await settle(miner, 1)
+    [embed] = miner.discord.session.posts[0][1]["embeds"]
+    assert ("Drop", "1 of 2") in [(f["name"], f["value"]) for f in embed["fields"]]
 
 
 async def test_claimed_plain_text_fallback_keeps_the_sentence(tmp_path):
@@ -242,21 +254,25 @@ async def test_403_sends_kick_trouble_once(tmp_path):
 
 async def test_a_403_in_the_pick_after_good_refreshes_is_one_message_per_outage(tmp_path):
     miner = wired(tmp_path, FakeAPI([camp("c1")]))
-    outcomes = [True, True, True, False, True]  # True: the pick is refused; False: a good pass
+    frozen_clock(miner)
+    # True: the pick is refused; False: a good pass; a number: a good pass that many seconds later
+    outcomes = [True, True, False, True, 900, 900, True]
     passes = []
 
     async def pick():
         passes.append(1)
         if len(passes) > len(outcomes):
             await asyncio.sleep(30)
-        if outcomes[len(passes) - 1]:
+        outcome = outcomes[len(passes) - 1]
+        if outcome is True:
             raise KickError(403)
+        miner.clock[0] += outcome
 
     miner._select_and_watch = pick
     async with running(miner):
         await until(lambda: len(passes) > len(outcomes))
         await asyncio.sleep(0.1)
-    assert len(contents(miner)) == 2  # the good pass in between ended the first outage
+    assert len(contents(miner)) == 2  # half an hour without a 403 ended the first outage
 
 
 async def test_run_owns_the_sender_and_cancels_it(tmp_path):

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -477,6 +478,17 @@ def test_save_replaces_a_wide_session_file(tmp_path):
     assert stat.S_IMODE(os.stat(tmp_path / "session.json").st_mode) == 0o600
 
 
+def test_clear_removes_what_a_hard_stop_left_of_a_save(tmp_path, monkeypatch):
+    store = SessionStore(tmp_path / "session.json")
+    with monkeypatch.context() as patch:  # the power goes between the write and the rename
+        patch.setattr("src.config.os.replace", lambda *_: None)
+        patch.setattr("src.config.Path.unlink", lambda *_a, **_k: None)
+        store.save([{"name": "session_token", "value": "1|abc", "domain": ".kick.com"}])
+    assert "1|abc" in next(tmp_path.iterdir()).read_text()
+    store.clear()
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_clear_removes_tmp(tmp_path):
     (tmp_path / "session.tmp").write_text("x")
     SessionStore(tmp_path / "session.json").clear()
@@ -506,3 +518,15 @@ def test_session_expires_reads_the_kick_session_cookie_in_utc():
         {"name": "session_token", "value": "a", "domain": "www.kick.com", "expires": 1800000000.5},
     ]
     assert session_expires(cookies) == datetime(2027, 1, 15, 8, 0, 0, 500000, tzinfo=UTC)
+
+
+def test_the_hand_written_session_of_the_readme_signs_in(tmp_path):
+    row = next(
+        line
+        for line in Path("README.md").read_text("utf-8").splitlines()
+        if "by hand" in line and "session.json" in line
+    )
+    text = re.search(r"`(\[?\{\"name\".*?)`", row)[1].replace("\\|", "|")
+    path = tmp_path / "session.json"
+    path.write_text(json.dumps(json.loads(text.replace("<id>", "1").replace("<token>", "abc"))))
+    assert SessionStore(path).load() is not None

@@ -193,9 +193,10 @@ async def test_each_key_fires_once_until_cleared():
         sender.notify("needs_link", "link", "c1")
     sender.notify("needs_link", "link", "c2")
     assert sender.queue.qsize() == 2
-    sender.clear("needs_link", "c1")
-    sender.notify("needs_link", "link", "c1")
-    assert sender.queue.qsize() == 3
+    sender.clear("needs_link", "c1")  # also withdraws the waiting one
+    assert sender.queue.qsize() == 1
+    assert sender.notify("needs_link", "link", "c1") is True
+    assert sender.queue.qsize() == 2
 
 
 async def test_queue_full_drops_newest_and_counts():
@@ -232,13 +233,14 @@ async def test_429_twice_keeps_the_claim_for_a_later_try(caplog):
 
 @pytest.mark.parametrize("status", [401, 404])
 async def test_rejected_webhook_is_marked_failing_and_not_retried(status, caplog):
-    sender = notifier(status)
+    sender = notifier(status, new_campaign=True)
     sender.notify("claimed", "one", "r1")
     with caplog.at_level("WARNING"):
         await drain(sender, 1)
     assert sender.failing == status and sender.status()["failing"] == status
-    sender.notify("claimed", "two", "r2")  # dropped while failing
-    assert sender.queue.qsize() == 0 and len(sender.session.posts) == 1
+    assert sender.notify("new_campaign", "no", "k") is False  # refused while failing
+    assert sender.notify("claimed", "two", "r2") is True  # kept for the hourly try
+    assert len(sender.session.posts) == 1
     assert f"Discord webhook failed: HTTP {status}" in caplog.text
     assert URL not in caplog.text and TOKEN not in caplog.text
 
@@ -459,9 +461,9 @@ def test_settings_stores_the_stripped_url():
 
 
 async def test_messages_skipped_while_failing_are_not_counted():
-    sender = notifier()
-    sender.failing = 404
-    sender.notify("claimed", "x", "r")
+    sender = notifier(new_campaign=True)
+    sender.failing, sender._retry_at = 404, sender.monotonic() + 9
+    sender.notify("new_campaign", "x", "r")
     assert sender.dropped == 0 and sender.queue.qsize() == 0
 
 
@@ -681,3 +683,31 @@ def test_a_claim_with_fields_drops_the_repeated_text():
         {"name": "Reward", "value": "R", "inline": True}
     ]
     assert build_embed("watching", "x", fields=[("Game", "G")])["description"] == "x"
+
+
+async def test_cleared_while_on_its_way_then_lost(tmp_path):
+    """clear() says "not withdrawn" for a batch on its way: the miner keeps its mark and never says
+    it again, so that batch must not be thrown away when the POST then fails."""
+    sender = notifier()
+    gate = asyncio.Event()
+    delivered = []
+
+    async def post(url, json=None, timeout=None, allow_redirects=True):
+        if not gate.is_set():
+            await gate.wait()
+            raise RequestException("down")
+        delivered.append(json)
+        return FakeResponse(204)
+
+    sender.session.post = post
+    assert sender.notify("at_risk", "c1 earned nothing", "c1:stuck")
+    task = asyncio.create_task(sender.run())
+    try:
+        await until(lambda: sender._posting)
+        withdrawn = sender.clear("at_risk", "c1:stuck")
+        gate.set()
+        await asyncio.sleep(0.05)
+        assert withdrawn or delivered or sender._retry or sender._posting
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

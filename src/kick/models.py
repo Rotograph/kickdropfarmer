@@ -62,10 +62,11 @@ def _time(value: Any, far: datetime | None = None) -> datetime | None:
         return None
     try:
         dt = datetime.fromisoformat(value)
-    except ValueError:
+        dt = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+        # UTC, because the texts print it as such; past the cap the conversion may overflow
+        return dt.astimezone(UTC) if dt <= DATE_CAP else far
+    except (ValueError, OverflowError):
         return None
-    dt = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
-    return dt if dt <= DATE_CAP else far
 
 
 DATE_CAP = datetime(3000, 1, 1, tzinfo=UTC)  # our choice: far past any real campaign
@@ -134,13 +135,13 @@ class ChannelInfo:
 
 
 def parse_campaigns(payload: Any) -> list[Campaign]:
-    campaigns = []
+    campaigns: dict[str, Campaign] = {}  # a repeated id is one campaign: every lookup goes by id
     for raw in _list(_dict(payload).get("data")):
         if not isinstance(raw, dict) or not (cid := _id(raw.get("id"))):
             continue
         category = _dict(raw.get("category"))
-        rewards = [
-            Reward(
+        rewards = {  # by id for the same reason
+            rid: Reward(
                 id=rid,
                 name=str(r.get("name") or "Reward"),
                 image_url=_absolute_url(str(r.get("image_url") or "")),
@@ -148,7 +149,7 @@ def parse_campaigns(payload: Any) -> list[Campaign]:
             )
             for r in _list(raw.get("rewards"))
             if isinstance(r, dict) and (rid := _id(r.get("id")))
-        ]
+        }
         channels = [
             slug
             for ch in _list(raw.get("channels"))
@@ -158,24 +159,44 @@ def parse_campaigns(payload: Any) -> list[Campaign]:
         if starts_at == DATE_CAP:
             continue  # a placeholder start: the campaign never starts, so it is not listed
         organization = _dict(raw.get("organization"))
-        campaigns.append(
-            Campaign(
-                id=cid,
-                name=str(raw.get("name") or "Unknown campaign"),
-                status=str(raw.get("status") or "unknown"),
-                starts_at=starts_at,
-                ends_at=_time(raw.get("ends_at")),
-                category_id=_int(category.get("id")),
-                category_name=str(category.get("name") or ""),
-                category_image=_absolute_url(str(category.get("image_url") or "")),
-                rewards=rewards,
-                channels=channels,
-                link_url=_http_url(raw.get("connect_url")),
-                organization=_str(organization.get("name")).strip(),
-                organization_id=_id(organization.get("id")),
-            )
+        campaign = Campaign(
+            id=cid,
+            name=str(raw.get("name") or "Unknown campaign"),
+            status=str(raw.get("status") or "unknown"),
+            starts_at=starts_at,
+            ends_at=_time(raw.get("ends_at")),
+            category_id=_int(category.get("id")),
+            category_name=str(category.get("name") or ""),
+            category_image=_absolute_url(str(category.get("image_url") or "")),
+            rewards=list(rewards.values()),
+            channels=channels,
+            link_url=_http_url(raw.get("connect_url")),
+            organization=_str(organization.get("name")).strip(),
+            organization_id=_id(organization.get("id")),
         )
-    return campaigns
+        if cid not in campaigns or not campaigns[cid].is_open:  # the open row is the one to mine
+            campaigns[cid] = campaign
+    return list(campaigns.values())
+
+
+def usable_list(campaigns: list[Campaign]) -> bool:
+    """False for an empty list and for one where Kick renamed a field: it keeps ended campaigns
+    listed for 30 days (docs.kick.com drops FAQ), so some campaign always has each."""
+    return (
+        any(c.status in ("active", "expired") for c in campaigns)
+        and any(c.category_id is not None for c in campaigns)
+        and any(r.required_units > 0 for c in campaigns for r in c.rewards)
+    )
+
+
+def carry_progress(old: list[Campaign], new: list[Campaign]) -> None:
+    """What the next progress answer leaves out keeps its last value, as in a poll: an answer
+    without progress must not undo claims and links or say that a campaign cannot finish."""
+    known = {(c.id, r.id): r for c in old for r in c.rewards}
+    for campaign in new:
+        for reward in campaign.rewards:
+            if last := known.get((campaign.id, reward.id)):
+                reward.progress, reward.claimed = last.progress, last.claimed
 
 
 def apply_progress(campaigns: list[Campaign], payload: Any) -> None:
@@ -197,7 +218,8 @@ def apply_progress(campaigns: list[Campaign], payload: Any) -> None:
                 isinstance(progress, float) and math.isfinite(progress)
             ):
                 reward.progress = float(min(max(progress, 0), 1))
-            reward.claimed = item.get("claimed") is True
+            if isinstance(claimed := item.get("claimed"), bool):  # left out: the last value stands
+                reward.claimed = claimed
             reward.required_units = _units(item.get("required_units")) or reward.required_units
 
 

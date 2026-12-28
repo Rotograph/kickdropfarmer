@@ -139,6 +139,7 @@ class SessionStore:
     def __init__(self, path: Path):
         self.path = path
         self._cookies: list[dict] | None = None
+        self.unsaved = False  # the last keep() could not write: the next refresh tries again
 
     def __repr__(self) -> str:
         return f"SessionStore({self.path}, present={self.present})"
@@ -158,13 +159,10 @@ class SessionStore:
                 data = json.loads(raw.decode())
         except (OSError, ValueError, RecursionError):  # RecursionError: nested thousands deep
             data = None
-        self._cookies = (
-            data
-            if isinstance(data, list)
-            and all(isinstance(c, dict) for c in data)
-            and session_token(data)
-            else None
-        )
+        rows = isinstance(data, list) and all(isinstance(c, dict) for c in data)
+        token = (session_token(data) if rows else None) or ""
+        # Any other character raises in every request, which ends the miner at each start.
+        self._cookies = data if token.isascii() and token.isprintable() and token else None
         return self._cookies
 
     def stage(self, cookies: list[dict] | None) -> None:
@@ -175,12 +173,32 @@ class SessionStore:
     def save(self, cookies: list[dict]) -> None:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_json(self.path, cookies)
-        self._cookies = cookies
+        self._cookies, self.unsaved = cookies, False
+
+    def keep(self, cookies: list[dict], *, replaces: bool = False) -> None:
+        """Save cookies Kick took. A disk that refuses the write (full, read-only) must not end a
+        working session: until a later save works they hold for this run alone. `replaces`: the
+        file may hold another account or a refused session, which no restart may bring back."""
+        try:
+            self.save(cookies)
+        except OSError as error:
+            log.warning("Could not save the Kick session: %s", type(error).__name__)
+            if replaces:
+                self.clear()
+            self._cookies, self.unsaved = cookies, True
 
     def clear(self) -> None:
-        self.path.unlink(missing_ok=True)
-        self.path.with_suffix(".tmp").unlink(missing_ok=True)
-        self._cookies = None
+        self._cookies, self.unsaved = None, False
+        try:
+            self.path.unlink(missing_ok=True)
+            self.path.with_suffix(".tmp").unlink(missing_ok=True)
+            for left in self.path.parent.glob(f".{self.path.name}-*"):  # write_json, cut short
+                left.unlink(missing_ok=True)
+        except OSError as error:  # a read-only disk must not keep the session in use
+            log.error(
+                "Could not delete the Kick session file (%s): a restart signs in with it again",
+                type(error).__name__,
+            )
 
     @property
     def cookies(self) -> list[dict] | None:

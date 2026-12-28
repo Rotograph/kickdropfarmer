@@ -99,6 +99,7 @@ class FakeMiner:
     set_open_cases = Miner.set_open_cases
     set_session_check = Miner.set_session_check
     _change = Miner._change  # the three setters above save through it
+    _say_signed_out = Miner._say_signed_out
     _save_settings = Miner._save_settings
 
     def __init__(self, directory, port):  # noqa: PLR0915
@@ -107,6 +108,9 @@ class FakeMiner:
         self.discord = DiscordNotifier(self.settings, FakeDiscordSession())
         self.discord.on_change = lambda: self.on_change()  # noqa: PLW0108 late binding: create_app replaces on_change
         self.sessions = SessionStore(directory / "session.json")
+        # A made-up session: without one Settings says "Signed out" while the fake miner watches.
+        self.sessions.save([{"name": "session_token", "domain": ".kick.com", "value": "made-up"}])
+        self._at_risk_sent = {}
         self.session_checked_at, self.session_check = None, ""
         self.state, self.reason, self.path = "watching", "", "websocket"
         self.last_refresh = datetime.now(UTC) - timedelta(minutes=2)

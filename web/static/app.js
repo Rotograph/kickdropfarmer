@@ -6,30 +6,39 @@ const loginPanel = new LoginPanel();
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
     star: 'M12 2.8l2.8 5.9 6.4.8-4.7 4.4 1.2 6.4L12 17.2l-5.7 3.1 1.2-6.4-4.7-4.4 6.4-.8z',
-    check: 'M5 12.5l4.5 4.5L19 7.5',
     ext: 'M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5',
     clock: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7v5l3 2',
-    play: 'M7 4.5v15l12-7.5z',
-    stop: 'M6 6h12v12H6z',
     up: 'M6 15l6-6 6 6',
     down: 'M6 9l6 6 6-6',
     close: 'M6 6l12 12M18 6L6 18',
 };
-const SOLID = new Set(['play', 'stop']);
+// Status marks, 14 x 14. Only the tone 'live' is green: minutes are being earned at this moment.
+const MARKS = {
+    play: 'M2 1 L13 7 L2 13Z',
+    pause: 'M2 1h3.5v12H2zM8.5 1H12v12H8.5z',
+    stop: 'M2 2h10v10H2z',
+    warning: 'M7 .5 L14 13.5 H0Z M6.2 5 v4.2 h1.6 V5Z M6.2 10.3 v1.7 h1.6 v-1.7Z',
+    cross: 'M2.6 1 L7 5.4 L11.4 1 L13 2.6 L8.6 7 L13 11.4 L11.4 13 L7 8.6 L2.6 13 L1 11.4 L5.4 7 L1 2.6Z',
+    check: 'M5.2 12.2 L.6 7.6 L2.2 6 L5.2 9 L11.8 2.2 L13.4 3.8Z',
+    ring: 'M7 1a6 6 0 1 0 0 12a6 6 0 1 0 0-12Zm0 1.7a4.3 4.3 0 1 1 0 8.6a4.3 4.3 0 1 1 0-8.6Z',
+};
+// The mark of each verdict kind.
+const STATE_MARK = {
+    earning: 'play', claim: 'play', late: 'warning', stall: 'warning', ended: 'warning', error: 'warning', paused: 'pause', stopped: 'stop',
+    idle: 'ring', checking: 'ring', reconnecting: 'ring', login: 'cross', offline: 'cross',
+};
 const PAGES = ['main', 'inventory', 'history', 'settings', 'help'];
 const shown = {};
 const drawnFrom = {};  // section id -> the state it was last drawn from while its page was visible
 let current = null;
 let page = null;
-const DEFAULT_STATUSES = ['active', 'upcoming'];
-const STATUS_KEYS = ['active', 'upcoming', 'finished', 'expired'];
-const FLAG_KEYS = ['starred', 'link', 'finish'];
-const statuses = new Set(DEFAULT_STATUSES);  // status chips pressed in Inventory; none pressed shows every campaign
-const flags = new Set();  // 'starred', 'link' (Needs you) and 'finish' chips
+const FLAG_KEYS = ['starred', 'finish'];
+const chips = new Set();  // groups pressed in Inventory; none pressed shows every group
+const flags = new Set();  // 'starred' and 'finish' (Can finish)
 let search = '';
 const channelDrafts = new Map();  // campaign id -> text typed in its Channel box, kept across re-renders
-const openRewards = new Set();  // campaign ids whose long reward list is expanded
-const openChannels = new Set();  // campaign ids whose Channel form is expanded
+const openRows = new Set();  // Inventory rows that are open: a campaign id, or 'sp:' and the sponsor for a row of several
+let endedOpen = null;  // the Ended group; null until the owner opens or closes it, then a chip or a search decides
 let skipOpen = false;  // survives card rebuilds, so the skip list stays open while the user reads it
 let detailsOpen = false;  // same for "Channel details and actions"
 let previewOpen = false;  // not stored: every visit starts without the Kick player
@@ -54,7 +63,7 @@ function stored(key) {
 function remember(key, value) {
     try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) { /* blocked storage: the page works without it */ }
 }
-const saveInventoryFilters = () => remember('kdm.inventory', { statuses: [...statuses], flags: [...flags] });
+const saveInventoryFilters = () => remember('kdm.groups', { groups: [...chips], flags: [...flags] });
 const saveHistoryFilters = () => remember('kdm.history', { game: $('history-game').value, since: $('history-since').value });
 
 function el(tag, text, attrs = {}) {
@@ -65,8 +74,8 @@ function el(tag, text, attrs = {}) {
 }
 
 // A missing or broken picture becomes an empty box of the same size, never the browser's broken-image icon.
-function placeholder(width, height) {
-    const box = el('span', null, { class: 'noimg' });
+function placeholder(width, height, kind) {
+    const box = el('span', null, { class: ('noimg ' + kind).trim() });
     box.style.width = width + 'px';
     box.style.height = height + 'px';
     return box;
@@ -80,23 +89,36 @@ function retryImages() {
     failedImages.clear();
     if (!heroImg?.node) heroImg = null;
     for (const c of historyRows) c.row = null;
-    for (const id of ['now-body', 'now-more', 'queue-list', 'campaigns-body']) delete shown[id];
+    for (const id of ['now-body', 'now-more', 'queue-list', 'upnext-list', 'campaigns-body', 'priority-list']) delete shown[id];
 }
-function picture(url, width, height) {
+// `kind`: 'cover' fills its box, 'gift' keeps its own shape.
+function picture(url, width, height, kind = '') {
     const src = safeUrl(url);
-    if (!src || failedImages.has(src)) return placeholder(width, height);
-    const img = el('img', null, { src, alt: '', width, height, loading: 'lazy', decoding: 'async' });
-    img.addEventListener('error', () => { imageFailed(src); img.replaceWith(placeholder(width, height)); });
+    if (!src || failedImages.has(src)) return placeholder(width, height, kind);
+    const img = el('img', null, { src, alt: '', class: kind, width, height, loading: 'lazy', decoding: 'async' });
+    img.addEventListener('error', () => { imageFailed(src); img.replaceWith(placeholder(width, height, kind)); });
     return img;
 }
 
 function icon(name) {
     const svg = document.createElementNS(SVG_NS, 'svg');
     const path = document.createElementNS(SVG_NS, 'path');
-    for (const [k, v] of Object.entries({ viewBox: '0 0 24 24', 'aria-hidden': 'true', focusable: 'false', class: SOLID.has(name) ? 'icon solid' : 'icon' })) svg.setAttribute(k, v);
+    for (const [k, v] of Object.entries({ viewBox: '0 0 24 24', 'aria-hidden': 'true', focusable: 'false', class: 'icon' })) svg.setAttribute(k, v);
     path.setAttribute('d', ICONS[name]);
     svg.append(path);
     return svg;
+}
+
+// A status mark is never alone: words that say the same follow it.
+function mark(name, tone) {
+    const svg = svgNode('svg', { viewBox: '0 0 14 14', 'aria-hidden': 'true', focusable: 'false', class: tone ? 'mark ' + tone : 'mark' });
+    svg.append(svgNode('path', { d: MARKS[name], 'fill-rule': 'evenodd' }));
+    return svg;
+}
+function marked(name, tone, text) {
+    const node = el('span', null, { class: 'key' });
+    node.append(mark(name, tone), text);
+    return node;
 }
 
 // Kick data is untrusted: only absolute http(s) URLs become links or images.
@@ -107,13 +129,6 @@ function safeUrl(value) {
     } catch (_) {
         return null;
     }
-}
-
-function pill(text, tone, extra = '', title = '') {
-    const node = el('span', text, { class: 'pill ' + extra });
-    if (title) node.title = title;
-    if (tone) node.dataset.tone = tone;
-    return node;
 }
 
 function setBar(track, done, total) {
@@ -143,16 +158,6 @@ function span(minutes) {
     return h ? `${h}${NB}h` + (rest ? ` ${rest}${NB}min` : '') : `${m}${NB}min`;
 }
 
-// finish comes from the server (src/web/state.py finish_info); empty when the campaign will finish or it does not apply.
-function finishText(c) {
-    if (!c.finish || c.finish.will_finish || !c.ends_at) return '';
-    // An upcoming campaign cannot be watched yet: compare with its run time, not the time left from now.
-    if (c.starts_at && new Date(c.starts_at) > Date.now()) return `Needs ${span(c.finish.needed_minutes)}, runs ${span((new Date(c.ends_at) - new Date(c.starts_at)) / 60000)}: will not finish`;
-    // can_finish is about the next reward, finish about all wanted rewards: say which part falls short.
-    const head = c.can_finish ? 'Later rewards need' : 'Needs';
-    return `${head} ${span(c.finish.needed_minutes)} more, ends in ${span((new Date(c.ends_at) - Date.now()) / 60000)}: will not finish`;
-}
-
 function ago(iso) {
     const seconds = Math.round((Date.now() - new Date(iso)) / 1000);
     if (!(seconds >= 60)) return 'just now';  // also catches clock skew and NaN
@@ -180,6 +185,7 @@ function listChange(before, after) {
 // The server counts the settings saves and sends the count with each reply.
 const noteRev = data => { if (typeof data?.rev === 'number') minSettingsRev = Math.max(minSettingsRev, data.rev); };
 
+const refusals = new WeakMap();  // control -> what the server had against its last save, '' when it only failed
 // aria-disabled instead of disabled: a disabled control drops keyboard focus mid-request.
 async function post(path, body, button, invalidText, what) {
     const action = actionOf(path, body, what);
@@ -190,12 +196,15 @@ async function post(path, body, button, invalidText, what) {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: body === undefined ? undefined : JSON.stringify(body),
         });
-        if (!response.ok) throw new Error(String(response.status));
-        noteRev(await response.json().catch(() => null));
+        const data = await response.json().catch(() => null);
+        if (!response.ok) throw new Error(data?.detail === 'password_required' ? data.detail : String(response.status));
+        noteRev(data);
         clearError(action);
-        return true;
+        return data ?? true;
     } catch (error) {
-        showError(invalidText && error.message === '422' ? invalidText : 'The request failed. Try again.', action, button);
+        const refused = error.message === 'password_required' ? 'Set a dashboard password first.' : invalidText && error.message === '422' ? invalidText : '';
+        if (button) refusals.set(button, refused);
+        showError(refused || 'The request failed. Try again.', action, button);
         return false;
     } finally {
         if (button) { button.removeAttribute('aria-disabled'); delete button.dataset.busy; }
@@ -239,9 +248,7 @@ function closeError() {
     errorBox.firstElementChild.textContent = '';
     noticeRoom();
     if (!focused) return;
-    const visible = n => n?.isConnected && n.getClientRects().length > 0;
-    const twin = fk && [...document.querySelectorAll(`[data-fk="${CSS.escape(fk)}"]`)].find(visible);  // a star is on two pages
-    (visible(control) ? control : twin || $('content')).focus();
+    (control?.isConnected && control.checkVisibility() ? control : fk && focusFk(document, fk) || $('content')).focus();  // a star is on two pages
 }
 let notifyTimer, notified = '';  // notified: the newest confirmation, so a caller can tell whether it is still its own
 function notify(text, stay = false) {
@@ -272,18 +279,31 @@ function fill(id, key, build) {
     // The hero Start button disappears once mining starts; the header toggle takes its focus.
     // A Watch button disappears once its channel is the watched one; the channel's link takes its focus.
     const link = focused.startsWith('w:') ? focusFk(target, 'l:' + focused.slice(2)) : null;
-    // A card can leave the list by the control in it (Ignore, the switch): then the page takes the focus.
     // A queue row can leave the five that are shown: then the queue's title takes it.
-    (next || link || $(focused === 'mining' ? 'toggle' : id === 'queue-list' ? 'queue-title' : 'content')).focus({ preventScroll: true });
+    (next || link || $(focused === 'mining' ? 'toggle' : id === 'queue-list' ? 'queue-title' : id === 'campaigns-body' ? 'campaigns-title' : 'content')).focus({ preventScroll: true });
 }
 
-const focusFk = (root, key) => root.querySelector(`[data-fk="${CSS.escape(key)}"]`);
+// The first one that is visible: a switch is in its row and in the opened row, a star on two pages.
+const focusFk = (root, key) => [...root.querySelectorAll(`[data-fk="${CSS.escape(key)}"]`)].find(n => n.checkVisibility());
 
 // Announce text in a status region: empty first, so an identical message is announced again.
+// The newest call wins: a "Saved" on its way must not appear over the next save.
+const saying = new WeakMap();
 function say(node, text) {
+    clearTimeout(saying.get(node));
     node.textContent = '';
-    setTimeout(() => { node.textContent = text; }, 50);
+    if (text) saying.set(node, setTimeout(() => { node.textContent = text; }, 50));
 }
+
+// The line beside a control: what became of its save. A failure is scrolled into view once its text is there.
+function tell(id, text, failed = false) {
+    const node = $(id);
+    node.className = failed ? 'error' : 'muted';
+    say(node, text);
+    if (failed) setTimeout(() => node.scrollIntoView({ block: 'nearest' }), 50);
+}
+const tellSaved = id => tell(id, 'Saved');
+const tellFailed = (id, control) => tell(id, 'Not saved. ' + (refusals.get(control) || 'Try again.'), true);
 
 // The one place that decides how a Start/Stop button looks; the header and hero buttons share it.
 function miningButton(button) {
@@ -291,12 +311,12 @@ function miningButton(button) {
     const label = running ? 'Stop mining' : isPaused() ? 'Resume now' : 'Start mining';
     if (button.dataset.mining !== label) {
         button.dataset.mining = label;
-        button.className = running ? 'secondary' : '';
-        button.replaceChildren(icon(running ? 'stop' : 'play'), el('span', label));
+        button.replaceChildren(mark(running ? 'stop' : 'play'), el('span', label));
     }
     return button;
 }
-const isPaused = () => current.miner.state === 'paused';
+// The settings know it first: a pass that waits for Kick, or a session renewal, ends before the state changes.
+const isPaused = () => current.miner.state === 'paused' || current.miner.mining_enabled && Boolean(current.miner.paused_until);
 const toggleMining = event => post(current.miner.mining_enabled && !isPaused() ? '/api/miner/stop' : '/api/miner/start', undefined, event.currentTarget);
 
 // "14:30", or "Thu 14:30" when the pause ends on another day than today.
@@ -319,7 +339,9 @@ const clockAt = when => Number.isFinite(+new Date(when)) ? untilText(new Date(wh
 let finishAnchor = { key: '', at: 0 };
 function finishAt(target) {
     const key = [target.campaign_id, target.reward, target.minutes, target.required].join('|');
-    if (finishAnchor.key !== key) finishAnchor = { key, at: Date.now() };
+    // After a pause or on another channel the wait starts over, while the minutes are still the same.
+    const since = lastStateAt - target.no_progress_seconds * 1000;
+    if (finishAnchor.key !== key || since - finishAnchor.at > 60000) finishAnchor = { key, at: Date.now() };
     return finishAnchor.at + Math.max(0, target.required - target.minutes) * 60000;
 }
 function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
@@ -328,23 +350,26 @@ const watchingText = () => lost ? 'Watching at ' + clockAt(lastStateAt) : 'Watch
 // Without a connection a section that already shows the newest state stays as it is, so a phone that wakes up does not jump.
 const kept = id => Boolean(lost) && drawnFrom[id] === current;
 
-// One reading of `current` for the header pill, the card tone and the headline, so the three never disagree.
-// The pill is a live region and never holds a ticking number; title and text may, and tickNow writes them in place.
+const LOST = {
+    offline: { tone: 'bad', pill: 'Connection lost', title: 'Connection to the miner lost' },
+    reconnecting: { tone: '', pill: 'Reconnecting', title: 'Reconnecting' },
+};
+// One reading of `current` for the status in the header, the headline and every green mark or bar, so they never disagree.
+// The status (`pill`) is a live region and never holds a ticking number; title and text may, and tickNow writes them in place.
 // While the connection is lost, `base` is the verdict of the last state: the body under the headline still follows it.
 function verdict() {
     const base = stateVerdict();
     if (!lost) return base;
-    const at = `Last message at ${clockAt(lastStateAt)}.`;
-    const words = lost === 'offline'
-        ? { tone: 'bad', pill: 'Connection lost', title: 'Connection to the miner lost', text: at + ' The miner may still be running.' }
-        : { tone: '', pill: 'Reconnecting', title: 'Reconnecting', text: at };
-    return { ...base, ...words, kind: lost, stale: true, base };
+    const text = `Last message at ${clockAt(lastStateAt)}.` + (lost === 'offline' ? ' The miner may still be running.' : '');
+    return { ...base, lead: null, big: null, ...LOST[lost], text, kind: lost, stale: true, base };
 }
+// Minutes are being earned now, also when they will not be enough. Nothing is green without this.
+const earns = () => ['earning', 'claim', 'late'].includes(verdict().kind);
 function stateVerdict() {
     const { miner, target } = current;
     if (miner.state === 'needs_login') return { kind: 'login', tone: 'bad', pill: 'Signed out', title: 'Sign in to Kick', text: 'Mining starts once a Kick account is connected. Use the sign-in window below or paste a session token.' };
-    if (isPaused()) return { kind: 'paused', tone: 'warn', pill: 'Paused until ' + untilText(miner.paused_until), title: 'Mining paused', text: `No channel is being watched. Mining resumes at ${untilText(miner.paused_until)}.` };
-    if (!miner.mining_enabled || miner.state === 'stopped') return { kind: 'stopped', tone: 'warn', pill: 'Stopped', title: 'Mining stopped', text: 'No channel is being watched. Start mining to earn drops again.' };
+    if (isPaused()) return { kind: 'paused', tone: '', pill: 'Paused until ' + untilText(miner.paused_until), title: 'Mining paused', text: `No channel is being watched. Mining resumes at ${untilText(miner.paused_until)}.` };
+    if (!miner.mining_enabled || miner.state === 'stopped') return { kind: 'stopped', tone: '', pill: 'Stopped', title: 'Mining stopped', text: 'No channel is being watched. Start mining to earn drops again.' };
     if (!target) {
         // The miner starts in this state with an empty reason, so it must not read as idle.
         if (miner.state === 'refreshing') return { kind: 'checking', tone: '', pill: 'Checking campaigns', title: 'Checking campaigns', text: 'The miner is asking Kick which campaigns are open.' };
@@ -359,19 +384,26 @@ function stateVerdict() {
     const late = at > endsMs + FINISH_GRACE_MS;
     const t = { endsMs, leftEnd, need, at, late };
     if (need > 0 && leftEnd <= 0) return { ...t, kind: 'ended', tone: 'warn', pill: 'Campaign ended', title: 'Campaign ended', text: 'The reward was not finished in time.' };
-    if (!need) return { ...t, kind: 'claim', tone: 'ok', pill: 'Claim pending', title: 'Reward complete, claim pending', text: '' };
+    if (!need) return { ...t, kind: 'claim', tone: 'live', pill: 'Claim pending', title: 'Reward complete, claim pending', text: '' };
     if (target.no_progress_seconds >= 180) {  // 180 s is one poll (120 s) plus margin
-        const then = miner.path === 'websocket' ? 'switches to the browser fallback' : 'gives up on this channel';
+        const then = miner.path === 'websocket' ? 'switches to a browser window' : 'gives up on this channel';
         const after = target.stall_window ? ` after ${Math.round(target.stall_window / 60)}${NB}min without progress` : '';
-        return { ...t, kind: 'stall', tone: 'warn', pill: 'No progress', title: `No progress for ${Math.floor(target.no_progress_seconds / 60)}${NB}min`, text: `The miner ${then}${after}.` };
+        // After an error at Kick the watch runs on, but nothing reads its minutes, so no switch comes either.
+        const text = miner.state === 'watching' ? `The miner ${then}${after}.` : miner.reason || 'The miner is asking Kick again.';
+        return { ...t, kind: 'stall', tone: 'warn', pill: 'No progress', title: `No progress for ${Math.floor(target.no_progress_seconds / 60)}${NB}min`, text };
     }
-    if (late) return { ...t, kind: 'late', tone: 'warn', pill: 'Will not finish in time', title: 'This drop will not finish in time', text: `It needs ${span(need)} more, but the campaign ends at ${clockAt(endsMs)}, in ${span(leftEnd)}.` };
-    const soon = at - Date.now() < 60000;
-    return { ...t, kind: 'earning', tone: 'ok', pill: 'Earning', title: 'Earning, next drop ' + (soon ? 'any moment now' : `in ${span((at - Date.now()) / 60000)}`), text: `Done around ${clockAt(at)}.` };
+    if (late) return { ...t, kind: 'late', tone: 'warn', pill: 'Will not finish in time', title: 'This drop will not finish in time', text: '' };
+    const earning = { ...t, kind: 'earning', tone: 'live', pill: 'Earning', text: '' };
+    if (at - Date.now() < 60000) return { ...earning, title: 'Earning, next drop any moment now' };
+    // `big` is drawn as the large figure. Only the time left to a reward has one, so a large figure always means that it goes well.
+    const lead = 'Earning, next drop in', big = span((at - Date.now()) / 60000);
+    return { ...earning, title: `${lead} ${big}`, lead, big };
 }
 
 const campaignById = id => current.campaigns.find(c => c.id === id);
-const nextCampaign = () => current.campaigns.filter(c => campaignState(c) === 'upcoming' && c.enabled && c.starts_at).sort((a, b) => time(a.starts_at) - time(b.starts_at))[0];
+// The first campaign to start that the settings let the miner mine.
+const offList = c => current.miner.unlisted === 'skip' && current.miner.game_order.length > 0 && !current.miner.game_order.some(g => g.id === c.game_id);
+const nextCampaign = () => current.campaigns.filter(c => campaignState(c) === 'upcoming' && c.enabled && c.starts_at && !offList(c) && (!c.rewards.length || openReward(c))).sort((a, b) => time(a.starts_at) - time(b.starts_at))[0];
 
 // The first other queue row that still finishes in time and is not skipped for another reason.
 function stillFinishes(target) {
@@ -379,59 +411,84 @@ function stillFinishes(target) {
     return row ? { name: row.name, reward: row.reward, need: Math.max(0, row.required - row.minutes) } : null;
 }
 
-// The reward that fills after the watched one.
-const rewardAfter = (camp, target) => camp?.rewards.find(r => !r.claimed && r.name !== target.reward && !isIgnored(r.name));
+// What the main block is about: the watched campaign, while paused or stopped the first of the queue, while waiting the next one to start.
+function nowSubject(v) {
+    const { target, queue } = current;
+    if ('need' in v) return { goal: target, camp: campaignById(target.campaign_id) };  // only target kinds carry `need`: a stopped snapshot can still hold a target
+    const first = (v.kind === 'paused' || v.kind === 'stopped') && queue[0];
+    if (first) return { goal: { ...first, campaign: first.name }, camp: campaignById(first.id) };
+    return { goal: null, camp: v.kind === 'idle' || v.kind === 'checking' ? nextCampaign() : undefined };
+}
+
+// The minutes the watched campaign can still get to before it ends.
+function reachOf(v, goal) {
+    if (!('need' in v)) return Infinity;
+    return goal.minutes + (v.late ? Math.max(0, Math.floor(v.leftEnd)) : v.leftEnd + FINISH_GRACE_MS / 60000);
+}
+
+// The two lines under the headline.
+function nowWords(v, { goal, camp }) {
+    const from = goal && [goal.campaign, camp?.game !== goal.campaign && camp?.game].filter(Boolean).join(', ');
+    const fromEnd = from + (!Number.isFinite(v.leftEnd) ? '' : v.leftEnd > 0 ? `\nEnds ${clockAt(v.endsMs)}, in ${span(v.leftEnd)}` : `\nEnded ${clockAt(v.endsMs)}`);
+    switch (v.kind) {
+        case 'earning': return [`${goal.reward}, around ${clockAt(v.at)}`, fromEnd];
+        case 'claim': return [goal.reward, fromEnd];
+        case 'ended': return [v.text, fromEnd];
+        case 'stall': return [`${goal.reward} still needs ${span(v.need)}`, `${fromEnd}\n${v.text}`];
+        case 'late': return [`${goal.reward} needs ${span(v.need)} more, the campaign ends ${clockAt(v.endsMs)}, in ${span(v.leftEnd)}`, `${from}. The miner gets to ${reachOf(v, goal)} of ${goal.required}${NB}min.`];
+        case 'paused': case 'stopped': return goal ? [`${goal.reward}, ${span(goal.required - goal.minutes)} to go`, from] : [v.text, ''];
+        case 'idle': case 'checking': return [v.text, camp ? `Next: ${camp.name}, ${startsText(camp.starts_at)}` : ''];
+        default: return [v.text, ''];
+    }
+}
+
+function headline(v) {
+    const title = $('now-title'), shape = v.kind + (v.big ? ' big' : '');
+    if (title.dataset.shape !== shape) {
+        title.dataset.shape = shape;
+        title.className = v.big ? '' : 'words';
+        const words = el('span', null, { class: v.tone === 'live' ? '' : v.tone });
+        words.append(mark(STATE_MARK[v.kind], v.tone), el('span'));
+        title.replaceChildren(words, ...(v.big ? [' ', el('strong')] : []));
+    }
+    setText(title.querySelector('span > span'), v.lead ?? v.title);
+    if (v.big) setText(title.lastElementChild, v.big);
+}
 
 // Values that tick every poll are written in place so they never force a rebuild. `keep`: only the headline changes.
 function tickNow(v, keep) {
-    const { target, cooldowns } = current;
     const live = name => $('now').querySelector(`[data-live="${name}"]`);
-    setText($('now-title'), v.title);
-    const text = live('text');
-    setText(text, v.text);
-    text.hidden = !v.text;
+    const subject = nowSubject(v.base ?? v), { goal, camp } = subject;
+    headline(v);
+    const [first, second] = v.stale ? [v.text, nowWords(v.base, subject)[1]] : nowWords(v, subject);
+    setText(live('goal'), first);
+    setText(live('from'), second);
+    live('from').hidden = !second;
     if (keep) return;
     v = v.base ?? v;
-    const next = live('next'), upcoming = nextCampaign();
-    if (next && upcoming) setText(next, startsText(upcoming.starts_at));
+    if (goal) {
+        const nodes = $('now-body').querySelectorAll('.leg'), reach = reachOf(v, goal);
+        rewardLegs(subject).forEach((leg, i) => tickLeg(nodes[i], leg, goal, reach));
+    }
     if ('need' in v) {
-        const { endsMs, leftEnd, need } = v;
-        const camp = campaignById(target.campaign_id), after = rewardAfter(camp, target);
-        const track = $('now-body').querySelector('.bar');
-        setBar(track, target.minutes, target.required);
-        track.setAttribute('aria-label', `Reward progress ${target.required ? Math.min(100, Math.round(target.minutes / target.required * 100)) : 0} percent`);
-        setText(live('mins'), `${target.minutes} of ${target.required}${NB}min`);
-        if (after) setText(live('then'), `Then: ${after.name} (${span(Math.max(0, after.required - after.minutes))})`);
-        const hasEnd = Number.isFinite(leftEnd);
-        const endText = hasEnd ? `campaign ends ${clockAt(endsMs)} (in ${span(leftEnd)})` : '';
-        const withEnd = head => head + (endText ? `, ${endText}` : '');
-        let right = hasEnd && leftEnd > 0 ? `Campaign ends ${clockAt(endsMs)}, in ${span(leftEnd)}` : '';
-        const can = live('can');
-        if (can) {  // late: the hatched part is the minutes still reachable before the campaign ends
-            const reach = Math.min(target.required, target.minutes + Math.floor(leftEnd));
-            right = `Reaches ${reach}${NB}min at most`;
-            const done = Math.min(100, target.required ? target.minutes / target.required * 100 : 0);
-            can.style.width = (target.required ? Math.max(0, Math.min(100 - done, (reach - target.minutes) / target.required * 100)) : 0) + '%';
-        }
-        const ends = live('ends'), later = live('later');
-        setText(ends, right);
-        ends.hidden = !right;
+        const { endsMs, leftEnd } = v, later = live('later');
+        const withEnd = head => head + (Number.isFinite(leftEnd) ? `, campaign ends ${clockAt(endsMs)} (in ${span(leftEnd)})` : '');
         let note = '';
-        if (v.kind === 'stall' && v.late) note = `Will not finish: needs ${span(need)}`;  // the end is already under the bar
+        if (v.kind === 'stall' && v.late) note = `${goal.reward} will not finish in time`;  // the lines above name the minutes and the end
         else if (v.kind !== 'ended' && v.kind !== 'late') {
             // The current reward finishes but another reward of the campaign does not: name that one.
             const f = camp?.finish;
             if (f && !f.will_finish && leftEnd > 0) {
                 const open = camp.rewards.filter(r => !r.claimed && !isIgnored(r.name));
-                const last = open.reduce((a, r) => (r.required - r.minutes > a.required - a.minutes ? r : a), open[0] || target);
-                note = withEnd(`${last.name} will not finish: needs ${span(f.needed_minutes)}`);
+                const last = open.reduce((a, r) => (r.required - r.minutes > a.required - a.minutes ? r : a), open[0] || goal);
+                note = withEnd(`${last.name ?? last.reward} will not finish: needs ${span(f.needed_minutes)}`);
             }
         }
         setText(later, note);
         later.hidden = !note;
     }
     const cool = live('cooldown');
-    if (cool) cool.textContent = cooldownText(cooldowns);
+    if (cool) cool.textContent = cooldownText(current.cooldowns);
 }
 
 function skipDetails(campaigns, cooldowns) {
@@ -495,9 +552,9 @@ function channelDetails(target) {
     if (target.title) info.append(el('p', target.title, { class: 'hero-title clamp', title: target.title }));
     const points = pointsLine();
     if (points) info.append(points);
-    if (current.miner.path) info.append(el('p', `Watch path: ${current.miner.path === 'browser' ? 'browser fallback' : current.miner.path}`, { class: 'muted' }));
+    if (current.miner.path) info.append(el('p', `Watch path: ${current.miner.path === 'browser' ? 'browser window' : current.miner.path}`, { class: 'muted' }));
     const showThumb = thumbShown();
-    const thumbToggle = el('button', showThumb ? 'Hide thumbnail' : 'Show thumbnail', { type: 'button', class: 'secondary thumb-toggle', 'data-fk': 'thumb' });
+    const thumbToggle = el('button', showThumb ? 'Hide thumbnail' : 'Show thumbnail', { type: 'button', class: 'thumb-toggle', 'data-fk': 'thumb' });
     thumbToggle.addEventListener('click', () => {
         heroPrefs = { ...heroPrefs, thumb: !thumbShown() };
         remember('kdm.hero', heroPrefs);
@@ -513,54 +570,76 @@ function channelDetails(target) {
     return box;
 }
 
-// Idle reasons from Miner._select_and_watch all describe a missing channel; any other idle reason is a Kick error or a backoff.
-const WAITING_REASONS = ['No live channel', 'No campaign of a game', 'Every ', 'Blocked channels', 'Kick credited no progress'];  // "Kick refused the channel search" is a Kick error, shown as a warning
+// Idle reasons from Miner._select_and_watch that only wait; any other one is a Kick error or a backoff.
+const WAITING_REASONS = ['No live channel', 'No campaign ', 'Every ', 'Blocked channels', 'Kick credited no progress', 'Earned rewards', 'Everything is earned'];  // a refused channel search and an empty or unreadable campaign list are Kick's trouble, shown as a warning
 const isWaiting = reason => !reason || WAITING_REASONS.some(p => reason.startsWith(p));
 
-function verdictBox() {
-    const box = el('div', null, { class: 'verdict' });
-    box.append(el('h2', null, { id: 'now-title' }), el('p', null, { 'data-live': 'text' }));
-    return box;
+// The reward line: one leg per reward on the campaign's one minute counter, each from the reward before it to its own.
+// Shown are the reward before the next one, the next one and what follows, filled up with earlier ones; `wide` ones only where there is room.
+const LEGS = 5, LEGS_PHONE = 3;
+function rewardLegs({ goal, camp }) {
+    const rewards = camp?.rewards.length ? [...camp.rewards].sort((a, b) => a.required - b.required) : [{ ...goal, name: goal.reward }];
+    const next = rewards.findIndex(r => r.name === goal.reward && r.required === goal.required && !r.claimed);  // Kick has campaigns with one name for every reward
+    const start = n => Math.max(0, Math.min(next < 0 ? rewards.length : next - 1, rewards.length - n));
+    const phone = start(LEGS_PHONE);
+    return rewards.map((r, i) => ({ r, before: i ? rewards[i - 1].required : 0, next: i === next, wide: i < phone || i >= phone + LEGS_PHONE }))
+        .slice(start(LEGS), start(LEGS) + LEGS);
 }
+// How much of a leg lies before `minutes`, from 0 to 1.
+const legPart = ({ r, before }, minutes) => r.required > before ? Math.max(0, Math.min(1, (minutes - before) / (r.required - before))) : Number(minutes >= r.required);
 
-function targetBody(v, target, campaigns, alt) {
-    const camp = campaigns.find(c => c.id === target.campaign_id);
-    const drop = el('div', null, { class: 'drop-now' });
-    const words = el('div');
-    words.append(el('strong', target.reward), el('p', [target.campaign, camp?.game !== target.campaign && camp?.game].filter(Boolean).join(' · '), { class: 'muted' }));
-    drop.append(picture(camp?.rewards.find(r => r.name === target.reward)?.image_url, 56, 56), words);
-    const track = bar(target.minutes, target.required, '');  // its real width from the start, so only a new value slides; tickNow writes the rest
-    if (v.kind === 'late') track.append(el('span', null, { class: 'can', 'data-live': 'can' }));
-    const ends = el('p', null, { class: 'ends' });
-    ends.append(el('strong', null, { 'data-live': 'mins' }), el('span', null, { 'data-live': 'ends' }));
-    const reach = el('div', null, { class: 'reach' });
-    reach.append(track, ends);
-    const out = [drop, reach];
-    if (alt) {
-        const line = el('p');
-        line.append('Can still finish: ', el('strong', alt.name), `, ${alt.reward} (${span(alt.need)}). `, el('a', 'Choose campaigns in Inventory', { href: '#inventory', 'data-fk': 'inventory' }));
-        out.push(line);
+function legNode({ r, next, wide }, goal) {
+    const li = el('li', null, { class: 'leg' + (r.claimed ? ' got' : '') + (next ? ' next' : '') + (wide ? ' wide' : '') });
+    const track = next ? bar(goal.minutes, goal.required, '') : el('div', null, { class: 'bar' });
+    if (!next) track.append(el('span'));
+    track.append(el('i', null, { class: 'miss', hidden: '' }));
+    const words = el('p');
+    words.append(el('b', r.name), next ? el('span', null, { 'data-live': 'mins' }) : r.claimed ? marked('check', '', 'Claimed')
+        : isIgnored(r.name) ? 'Ignored' : r.minutes >= r.required ? 'Not claimed yet' : `at ${r.required}${NB}min`);
+    li.append(picture(r.image_url, 64, 64, 'gift'), track, words);
+    return li;
+}
+function tickLeg(node, leg, goal, reach) {
+    const track = node.querySelector('.bar'), miss = track.lastElementChild;
+    if (leg.next) {
+        setBar(track, goal.minutes, goal.required);
+        track.setAttribute('aria-label', `Reward progress ${goal.required ? Math.min(100, Math.round(goal.minutes / goal.required * 100)) : 0} percent`);
+        setText(node.querySelector('[data-live="mins"]'), `${goal.minutes} of ${goal.required}${NB}min`);
     }
-    if (rewardAfter(camp, target)) out.push(el('p', null, { class: 'muted', 'data-live': 'then' }));
-    out.push(el('p', null, { class: 'skip-note', 'data-live': 'later', hidden: '' }));
-    return out;
+    const done = leg.r.claimed ? 1 : legPart(leg, goal.minutes), end = Math.max(done, legPart(leg, reach));
+    track.firstElementChild.style.width = done * 100 + '%';
+    miss.style.left = end * 100 + '%';  // dashed: minutes the campaign ends before
+    miss.hidden = end >= 1;
 }
 
-function plainBody(v, upcoming) {
-    const out = [];
+function nowBody(v, { goal, camp }, legs, alt) {
+    const hero = el('div', null, { class: 'hero' });
+    const art = picture(camp?.game_image, 210, 280, 'cover');
+    if (art.tagName === 'IMG') hero.append(art);  // without one the words take its place
+    const words = el('div', null, { class: 'verdict' });
+    words.append(el('h2', null, { id: 'now-title' }), el('p', null, { class: 'goal', 'data-live': 'goal' }), el('p', null, { class: 'from', 'data-live': 'from' }));
+    if (alt) {
+        const line = el('p', null, { class: 'alt' });
+        line.append('Can still finish: ', el('strong', alt.name), `, ${alt.reward} (${span(alt.need)}). `, el('a', 'Choose campaigns in Inventory', { href: '#inventory', 'data-fk': 'inventory' }));
+        words.append(line);
+    }
     if (v.kind === 'stopped' || v.kind === 'paused') {
-        const actions = el('div', null, { class: 'hero-actions' });
         const start = miningButton(el('button', null, { type: 'button', 'data-fk': 'mining' }));
         start.addEventListener('click', toggleMining);
-        actions.append(start);
-        out.push(actions);
+        words.append(start);
     }
-    if (upcoming) {
-        const line = el('p');
-        line.append('Next campaign: ', el('strong', upcoming.name), ' ', el('span', null, { 'data-live': 'next' }));
-        out.push(line);
+    hero.append(words);
+    if (goal) {
+        const list = el('ol', null, { class: 'legs', 'aria-label': 'Rewards of this campaign' });
+        list.append(...legs.map(leg => legNode(leg, goal)));
+        hero.append(list, el('p', null, { class: 'legs-foot warn', 'data-live': 'later', hidden: '' }));
+        if (camp?.rewards.length > LEGS_PHONE) {
+            const all = el('p', null, { class: 'legs-foot' + (camp.rewards.length > LEGS ? '' : ' narrow') });
+            all.append(el('a', `Show all ${camp.rewards.length} rewards`, { href: '#inventory/' + encodeURIComponent(camp.id), 'data-fk': 'rewards' }));
+            hero.append(all);
+        }
     }
-    return out;
+    return [hero];
 }
 
 // Skipped campaigns and, while watching, the channel details: one click away from the verdict.
@@ -600,101 +679,85 @@ $('preview-toggle').addEventListener('click', () => {
 });
 
 function renderNow(v = verdict()) {
-    const { miner, target, campaigns } = current;
+    const { miner, target } = current;
     $('now').dataset.mode = v.kind;
-    $('now').dataset.tone = v.tone;
+    $('now').classList.toggle('earns', earns());
     renderNeed();
     const head = v, keep = kept('now-body');
     v = v.base ?? v;
     if (['stopped', 'paused', 'login'].includes(v.kind)) previewOpen = false;  // after a stop it waits for a new press
     syncPreview(('need' in v ? target?.channel : miner.idle_channel) || '');  // same rule as renderHealth
-    const camp = campaigns.find(c => c.id === target?.campaign_id);
     const alt = v.kind === 'late' || (v.kind === 'stall' && v.late) ? stillFinishes(target) : null;
-    const upcoming = v.kind === 'idle' || v.kind === 'checking' ? nextCampaign() : null;
+    const subject = nowSubject(v), legs = subject.goal ? rewardLegs(subject) : [];
     // The kind is in the key: a changed verdict changes the structure, not only the words. Ticking values are written by tickNow.
-    const rewards = camp?.rewards.map(({ minutes, ...rest }) => rest);
-    const key = JSON.stringify([v.kind, target && [target.campaign_id, target.campaign, target.reward, target.required, target.ends_at], camp?.game, rewards, miner.ignored_rewards, miner.mining_enabled, alt, upcoming && [upcoming.id, upcoming.name, upcoming.starts_at]]);
-    if (!keep) fill('now-body', key, () => {
-        const wrap = el('div', null, { class: 'hero' });
-        wrap.append(verdictBox(), ...('need' in v ? targetBody(v, target, campaigns, alt) : plainBody(v, upcoming)));  // only target kinds carry `need`: a stopped snapshot can still hold a target
-        return [wrap];
-    });
+    const key = JSON.stringify([v.kind, subject.goal?.required, subject.camp?.id, subject.camp?.game_image, subject.camp?.rewards.length, miner.ignored_rewards, miner.mining_enabled, alt,
+        legs.map(({ r: { minutes, ...rest }, ...leg }) => [rest, leg, minutes >= rest.required])]);
+    if (!keep) fill('now-body', key, () => nowBody(v, subject, legs, alt));
     renderMore(v);
     // A hidden page keeps its stale body (fill skips it), which may lack the nodes tickNow writes; showPage re-renders.
     if (keep || shown['now-body'] === key) tickNow(head, keep);
 }
 
-// How many campaigns wait for the owner. The link opens Inventory with exactly those, without storing that filter.
+// How many campaigns wait for the owner. They are the first group of Inventory.
 function renderNeed() {
-    const count = current.campaigns.filter(FLAG_TEST.link).length;
+    const count = current.campaigns.filter(c => c.needs).length;
     if (!count && $('now-need').contains(document.activeElement)) $('content').focus({ preventScroll: true });  // the link goes away
     fill('now-need', String(count), () => {
         if (!count) return [];
         const link = el('a', count === 1 ? '1 campaign needs you' : `${count} campaigns need you`, { href: '#inventory', 'data-fk': 'need' });
-        link.addEventListener('click', () => {
-            showAllCampaigns();
-            flags.add('link');
-        });
-        return [link];
+        link.addEventListener('click', showAllCampaigns);
+        return [mark('warning', 'warn'), link];
     });
 }
 
-const gameRank = id => current.miner.game_order.findIndex(g => g.id === id) + 1;
-const STATE_LABEL = { active: 'Active', upcoming: 'Upcoming', finished: 'Finished', expired: 'Expired' };
 const startsText = iso => {
     const left = timeLeft(iso).replace(/ left$/, '');
     return left === 'ended' ? 'starts now' : `starts ${dayOf(iso)}, in ${left}`;
 };
 
 // Kick only reports "active" and "expired"; upcoming and finished come from the dates and the rewards.
-function campaignState(c) {
-    const now = Date.now();
+function campaignState(c, now = Date.now()) {
     if (c.rewards.length && c.rewards.every(r => r.claimed)) return 'finished';
     if (c.status !== 'active' || (c.ends_at && new Date(c.ends_at) < now)) return 'expired';
     if (c.starts_at && new Date(c.starts_at) > now) return 'upcoming';
     return 'active';
 }
-// 'finish' hides only active campaigns that cannot finish; the other states are chosen with their status chips.
-const FLAG_TEST = { starred: c => c.preferred, link: c => Boolean(c.needs), finish: c => campaignState(c) !== 'active' || c.can_finish };
-
-function matches(c) {
-    const words = search.trim().toLowerCase();
-    return (!statuses.size || statuses.has(campaignState(c)))
-        && [...flags].every(f => FLAG_TEST[f](c))
-        && (!words || (c.name + ' ' + (c.game || '')).toLowerCase().includes(words));
-}
-
 // Clears what can hide a campaign in Inventory, without storing that.
 function showAllCampaigns() {
-    statuses.clear(); flags.clear();
+    chips.clear(); flags.clear();
     search = ''; $('campaign-search').value = '';
+    endedOpen = null;
 }
 
-let wantedCampaign = '';  // the id of an #inventory/<id> address, until its card got the focus
+let wantedCampaign = '';  // the id of an #inventory/<id> address, until its row got the focus
 function focusCampaign() {
     if (!wantedCampaign || page !== 'inventory' || !current?.campaigns.length) return;
     const c = campaignById(wantedCampaign);
     wantedCampaign = '';
     if (!c) return;  // Kick no longer lists it
-    if (!matches(c)) { showAllCampaigns(); renderCampaigns(); }
-    const card = cards.get(c.id);
-    card.focus({ preventScroll: true });
-    card.scrollIntoView();
+    const holds = row => row.includes(c);
+    const groups = groupCampaigns(current, lastStateAt);
+    if (!Object.values(shownRows(groups)).flat().some(holds)) showAllCampaigns();
+    openRows.add(needRows(groups.needs, channelDrafts).find(holds)?.length > 1 ? 'sp:' + c.sponsor : c.id);
+    if (groups.ended.includes(c)) endedOpen = true;
+    holdUntil = 0;
+    renderCampaigns(false);
+    const row = listRows().find(li => li.ids.includes(c.id));
+    row.querySelector('.row-name').focus({ preventScroll: true });
+    row.scrollIntoView({ block: 'start' });
 }
 
 const time = iso => iso ? new Date(iso).getTime() : Infinity;
-// Active: watching, starred, ends soonest. Upcoming: starts soonest. Finished and expired: ended most recently first.
-function compareCampaigns(a, b, watchingId) {
-    const sa = campaignState(a), sb = campaignState(b);
-    if (sa !== sb) return STATUS_KEYS.indexOf(sa) - STATUS_KEYS.indexOf(sb);
-    if (sa === 'active') return (b.id === watchingId) - (a.id === watchingId) || b.preferred - a.preferred || time(a.ends_at) - time(b.ends_at);
-    if (sa === 'upcoming') return time(a.starts_at) - time(b.starts_at);
-    return (b.ends_at ? time(b.ends_at) : 0) - (a.ends_at ? time(a.ends_at) : 0);
+// Active: starred, ends soonest. Upcoming: starts soonest.
+function compareCampaigns(a, b) {
+    const active = campaignState(a) === 'active';
+    if (active !== (campaignState(b) === 'active')) return active ? -1 : 1;
+    return active ? b.preferred - a.preferred || time(a.ends_at) - time(b.ends_at) : time(a.starts_at) - time(b.starts_at);
 }
 
 const dayOf = iso => new Date(iso).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' });
 
-// `c` is the campaign the card was drawn from; a state event can have replaced it by the time a request answers.
+// `c` is the campaign the row was drawn from; a state event can have replaced it by the time a request answers.
 async function saveCampaign(c, change, control) {
     if (!await post('/api/campaigns/' + encodeURIComponent(c.id), change, control)) return false;
     Object.assign(campaignById(c.id) ?? {}, change);  // shown now, not at the next state event
@@ -703,91 +766,13 @@ async function saveCampaign(c, change, control) {
     return true;
 }
 
-function renderCampaign(c, watching) {
-    const card = el('article', null, { class: 'campaign' + (watching ? ' watching' : '') + (c.enabled ? '' : ' off'), tabindex: '-1', 'data-fk': 'c:' + c.id });
-    const head = el('div', null, { class: 'campaign-head' });
-    if (safeUrl(c.game_image)) head.append(picture(c.game_image, 44, 60));
-    const title = el('div');
-    title.append(el('h3', c.name));
-    const meta = el('p', c.game || '', { class: 'muted' });
-    const upcoming = campaignState(c) === 'upcoming' && c.starts_at;
-    {
-        if (c.game) meta.append(' · ');
-        const at = upcoming ? c.starts_at : c.ends_at;
-        const left = at ? timeLeft(at).replace(/ left$/, '') : '';
-        const endText = c.ends_at ? (left === 'ended' && !upcoming ? 'ended ' : 'ends ') + dayOf(c.ends_at) : 'ends unknown';
-        const parts = upcoming ? [startsText(c.starts_at), endText]
-            : left && left !== 'ended' ? [endText, left + ' left'] : [endText];
-        parts.forEach((part, i) => {
-            if (i) meta.append(' · ');
-            const piece = el('span', part, { class: 'nw' });  // a value never wraps in the middle
-            if (!i && at) piece.title = (upcoming ? 'Starts ' : 'Ends ') + new Date(at).toLocaleString();
-            meta.append(piece);
-        });
-    }
-    title.append(meta);
-    head.append(title);
-    const state = campaignState(c);
-    if (watching) head.append(lost ? pill(watchingText()) : pill(watchingText(), 'ok', 'live'));
-    else if (state !== 'active') head.append(pill(STATE_LABEL[state], null, 'plain'));
-    const rank = gameRank(c.game_id);
-    if (rank) head.append(pill('#' + rank, null, 'plain rank-badge', 'Mining priority ' + rank));
-    card.append(head);
-    // A refused claim is not always the skip reason: the last reward leaves nothing to skip, and another reason can come first.
-    const refused = c.needs !== 'refused' ? '' : c.skip_code === 'refused' ? 'Ignore that reward to mine the rest.' : 'Kick refused the claim. Ignore the reward to hide this.';
-    const note = [c.skip_reason && 'Not mining: ' + c.skip_reason, refused].filter(Boolean).join('. ');
-    if (note) card.append(el('p', note, { class: 'skip-note' }));
-    const warning = finishText(c);
-    if (warning) card.append(el('p', warning, { class: 'skip-note' }));
+// ---- Inventory: one list in groups (inventory.js). The name of a row opens it.
+const safeId = id => id.replace(/[^\w-]/g, '_');
+// The reward a row is about. All rewards share one minute counter, so the lowest open one is finished or next.
+const openReward = c => c.rewards.filter(r => !r.claimed && !isIgnored(r.name)).sort((a, b) => a.required - b.required)[0] ?? null;
 
-    const rewards = el('ul', null, { class: 'rewards' });
-    for (const r of c.rewards) {
-        const item = el('li', null, { class: 'reward' + (r.claimed ? ' done' : '') });
-        item.append(picture(r.image_url, 28, 28));
-        item.append(el('span', r.name, { class: 'name' }));
-        if (r.claimed) {
-            const mark = el('span', null, { class: 'claimed-mark' });
-            mark.append(icon('check'), 'Claimed');
-            item.append(mark);
-        } else {
-            const ignored = isIgnored(r.name);
-            const side = el('span', null, { class: 'reward-side' });
-            if (ignored) side.append(el('span', 'Ignored', { class: 'ignored-mark' }));
-            side.append(el('span', `${r.minutes} / ${r.required}${NB}min`, { class: 'mins' }), ignoreButton(r, c, ignored));
-            item.append(side);
-            if (state !== 'upcoming') item.append(bar(r.minutes, r.required, 'Progress for ' + r.name));  // nothing can have progressed yet
-        }
-        rewards.append(item);
-    }
-    if (c.rewards.length) {
-        const claimedCount = c.rewards.filter(r => r.claimed).length;
-        card.append(el('p', `${claimedCount} of ${c.rewards.length} claimed`, { class: 'claim-count' }));
-        if (c.rewards.length > 3) {
-            const open = openRewards.has(c.id);
-            rewards.id = 'rewards-' + c.id.replace(/[^\w-]/g, '_');
-            rewards.hidden = !open;
-            const more = el('button', open ? 'Hide rewards' : `Show all ${c.rewards.length} rewards`, {
-                type: 'button', class: 'secondary more', 'aria-expanded': String(open), 'aria-controls': rewards.id, 'data-fk': 'rw' + c.id,
-            });
-            more.addEventListener('click', () => {
-                if (!openRewards.delete(c.id)) openRewards.add(c.id);
-                renderCampaigns();
-            });
-            card.append(more);
-        }
-        card.append(rewards);
-    }
-
-    const link = safeUrl(c.connect_url);
-    if (link) {
-        const a = newTabLink('Link your account', link, { class: 'button secondary', 'data-fk': 'lk' + c.id });
-        a.append(icon('ext'));
-        card.append(a);
-    }
-    if (safeUrl(c.link_url) && state !== 'expired' && state !== 'finished') card.append(linkRow(c));
-
-    if (state === 'expired' || state === 'finished') return card;  // nothing left to mine or prefer
-
+// In the row on a wide list, with its label in the opened row on a narrow one.
+function campaignSwitch(c, labelled) {
     const toggle = el('input', null, {
         type: 'checkbox', role: 'switch', 'aria-label': 'Mine this campaign: ' + c.name, 'data-fk': 'on' + c.id,
     });
@@ -797,115 +782,296 @@ function renderCampaign(c, watching) {
         if (await saveCampaign(c, { enabled }, toggle)) notify(`Switched ${enabled ? 'on' : 'off'}: ${c.name}`);
         else toggle.checked = !enabled;
     });
-    const label = el('label', null, { class: 'switch' });
-    label.append(toggle, el('span', 'Mine this campaign'));
-    card.append(channelForm(c));
-    const foot = el('div', null, { class: 'campaign-foot' });
-    const actions = el('div', null, { class: 'campaign-actions' });
-    actions.append(starButton(c));
-    foot.append(label, actions);
-    card.append(foot);
-    return card;
+    const label = el('label', null, { class: labelled ? 'switch flip' : 'switch' });
+    label.append(toggle, ...(labelled ? [el('span', 'Mine this campaign')] : []));
+    return label;
 }
 
-const LINK_TEXT = {
-    linked: 'linked (a claim worked)',
-    unlinked: 'not linked (Kick refused a claim)',
-    owner_unlinked: 'not linked (Kick refused a claim)',
-};
+function rewardList(c) {
+    const ended = ['finished', 'expired'].includes(campaignState(c));
+    const list = el('ul', null, { class: 'gifts' });
+    for (const r of c.rewards) {
+        const ignored = isIgnored(r.name), item = el('li', null, { class: r.claimed ? 'got' : '' });
+        const text = el('div'), state = el('p');
+        if (r.claimed) state.append(mark('check'), 'Claimed');
+        else state.append(ended ? 'Not claimed' : `${ignored ? 'Ignored, ' : ''}${r.minutes} of ${r.required}${NB}min`);
+        text.append(el('p', r.name), state);
+        item.append(picture(r.image_url, 56, 56, 'gift'), text);
+        if (!r.claimed && !ended) item.append(ignoreButton(r, c, ignored));
+        list.append(item);
+    }
+    return list;
+}
 
 // Kick does not say whether the account is linked: the miner learns it from Kick's claim answers.
-function linkRow(c) {
-    const row = el('div', null, { class: 'link-row' });
-    const status = LINK_TEXT[c.link_state] || 'not tested yet (the first reward tests it)';
-    row.append(el('span', 'Sponsor account: ' + status, { class: 'muted' }));
-    if (safeUrl(c.connect_url)) row.append(el('span', 'Kick asks you to link this account', { class: 'muted' }));
-    return row;
-}
+const LINK_TEXT = {
+    linked: 'linked, a claim worked',
+    unlinked: 'not linked, Kick refused a claim',
+    owner_unlinked: 'not linked, Kick refused a claim. After linking, claim one reward on kick.com',
+};
+const accountState = c => el('p', 'Sponsor account: ' + (LINK_TEXT[c.link_state] || 'not tested yet, the first reward tests it'), { class: 'small muted' });
+// One per row: the Needs you row has it, or the opened row.
+const linkButton = (c, text, href) => newTabLink(text, href, { class: 'button small act', 'data-fk': 'lk' + c.id });
+const linkText = c => c.organization ? `Link ${c.organization} account` : 'Link your account';
 
 // The channel the miner tries first for this campaign. The server reads a name or a kick.com link.
 function channelForm(c) {
-    const id = 'ch-' + c.id.replace(/[^\w-]/g, '_');
-    const unusable = Boolean(c.channel_override) && c.override_usable === false;  // null: just saved, not known yet
-    // An unsaved change or an unusable override keeps the form (and its warning) open; the toggle says so.
-    const unsaved = channelDrafts.has(c.id);
-    const forced = unsaved || unusable;
-    const open = openChannels.has(c.id) || forced;
-    const form = el('form', null, { class: 'add-game channel-form', id: id + '-form' });
-    form.hidden = !open;
-    const toggle = el('button', 'Channel: ' + (c.channel_override || 'automatic') + (unusable ? ' (not used)' : '') + (unsaved ? ' (unsaved change)' : ''), {
-        type: 'button', class: 'channel-toggle', 'aria-expanded': String(open), 'aria-controls': form.id, 'data-fk': 'chd' + c.id,
-    });
-    if (forced) toggle.setAttribute('aria-disabled', 'true');
-    toggle.addEventListener('click', () => {
-        if (unusable) return;
-        if (channelDrafts.has(c.id)) return renderCampaigns();  // rebuild so the toggle shows the unsaved-change hint
-        if (forced) openChannels.add(c.id);  // the draft was reverted since the render: close it again below
-        if (!openChannels.delete(c.id)) openChannels.add(c.id);
-        renderCampaigns();
-    });
-    const block = el('div', null, { class: 'channel-block' });
-    block.append(toggle, form);
-    const input = el('input', null, { id, type: 'text', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'off', 'data-fk': 'ch' + c.id });
-    const draft = channelDrafts.get(c.id);
+    const id = 'ch-' + safeId(c.id);
+    const form = el('form', null, { class: 'try-first' });
+    const input = el('input', null, { id, type: 'text', placeholder: 'Automatic', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'off', 'aria-label': 'Channel to try first for ' + c.name, 'data-fk': 'ch' + c.id });
+    const draft = channelDrafts.get(c.id), unsaved = el('span', 'Unsaved change', { class: 'small muted' });
     input.value = draft?.value ?? c.channel_override;
     if (draft) input.setSelectionRange(draft.start, draft.end);  // caret survives a re-render
-    // Only a changed value is a draft; clicking into an untouched box must not lock the disclosure open.
+    unsaved.hidden = !draft;
+    // Only a changed value is a draft: clicking into an untouched box must not hold the row open.
     const remember = () => {
         if (input.value.trim() === (c.channel_override || '')) channelDrafts.delete(c.id);
-        else {
-            channelDrafts.set(c.id, { value: input.value, start: input.selectionStart, end: input.selectionEnd });
-            openChannels.add(c.id);  // stays open (and focused) if the draft is typed back to the stored value
-        }
+        else channelDrafts.set(c.id, { value: input.value, start: input.selectionStart, end: input.selectionEnd });
+        unsaved.hidden = !channelDrafts.has(c.id);
     };
     for (const type of ['input', 'keyup', 'click', 'select']) input.addEventListener(type, remember);
-    const save = el('button', 'Save', { type: 'submit', class: 'secondary', 'aria-label': 'Save channel for ' + c.name, 'data-fk': 'chs' + c.id });
-    const clear = el('button', 'Clear', { type: 'button', class: 'secondary', 'aria-label': 'Clear channel for ' + c.name, 'data-fk': 'chc' + c.id });
-    form.append(el('label', 'Channel', { for: id }), input, save, clear);
-    const send = async (value, button) => {
-        const from = campaignById(c.id)?.channel_override;  // the pick before this save
-        if (await post('/api/campaigns/' + encodeURIComponent(c.id), { channel: value }, button, 'Enter a Kick channel name or a kick.com link.')) {
-            channelDrafts.delete(c.id);
+    input.addEventListener('input', () => holdRedraw(1000));
+    const save = el('button', 'Save', { type: 'submit', 'aria-label': 'Save channel for ' + c.name, 'data-fk': 'chs' + c.id });
+    form.append(el('label', 'Channel to try first', { for: id }), input, save, unsaved);
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const value = input.value.trim(), from = campaignById(c.id)?.channel_override;  // the pick before this save
+        if (await post('/api/campaigns/' + encodeURIComponent(c.id), { channel: value }, save, 'Enter a Kick channel name or a kick.com link.')) {
+            if (channelDrafts.get(c.id)?.value.trim() === value) channelDrafts.delete(c.id);  // not what was typed meanwhile
             const live = campaignById(c.id);
-            // Unless the stored slug is already in: the next state event brings it, and whether it is usable; until then no stale "(not used)".
+            // Unless the stored slug is already in: the next state event brings it, and whether it is usable.
             if (live && live.channel_override === from) Object.assign(live, { channel_override: value, override_usable: null });
-            if (!value) input.value = '';  // a Save of spaces is a Clear
+            if (!input.value.trim()) input.value = '';  // a Save of spaces is a Clear
             notify(value ? 'Saved' : 'Cleared');
             if (value && current.target?.campaign_id === c.id) startPendingPick(c.id, from);
         }
-        renderCampaigns();  // update the "(unsaved change)" note now, not at the next state event
-    };
-    form.addEventListener('submit', event => { event.preventDefault(); send(input.value.trim(), save); });
-    clear.addEventListener('click', () => { input.value = ''; remember(); send('', clear); });  // a failed Clear keeps the empty box as a draft
-    if (c.channel_override && c.override_usable === false) {
+        holdUntil = 0;
+        renderCampaigns();
+    });
+    if (unusedPick(c)) {
         const blocked = current.miner.blocked_channels.includes(c.channel_override.toLowerCase());
-        form.append(el('p', blocked ? 'On your blocklist, so it is not used.' : "Not on this campaign's channel list, so it is not used.", { class: 'muted' }));
+        form.append(el('p', blocked ? 'On your blocklist, so it is not used.' : "Not on this campaign's channel list, so it is not used.", { class: 'small muted' }));
     }
-    return block;
+    return form;
+}
+const unusedPick = c => Boolean(c.channel_override) && c.override_usable === false;  // null: just saved, not known yet
+
+// What opens under a row: every reward, then what the owner can set for this campaign.
+function campaignPanel(c, group) {
+    const rewards = c.rewards.length ? rewardList(c) : el('p', 'Kick gives no rewards for it yet.', { class: 'muted' });
+    if (group === 'ended') return [rewards];
+    const own = el('div', null, { class: 'own' });
+    if (group !== 'out' || c.enabled) {  // a campaign that is switched off under Not mined has its switch in the row at every width
+        const toggle = campaignSwitch(c, true);
+        if (['mining', 'later'].includes(group)) toggle.classList.add('narrow-only');
+        own.append(toggle);
+    }
+    own.append(channelForm(c));
+    const link = safeUrl(c.connect_url) || (['unlinked', 'owner_unlinked'].includes(c.link_state) && safeUrl(c.link_url));
+    if (link && group !== 'needs') own.append(linkButton(c, linkText(c), link));
+    if (safeUrl(c.link_url) || safeUrl(c.connect_url)) own.append(accountState(c));
+    return [rewards, own];
 }
 
-let cards = new Map();  // campaign id -> its card in the grid
-function renderCampaigns() {
-    if (page !== 'inventory') return;  // showPage draws it
-    const { campaigns, target, miner } = current;
-    for (const chip of document.querySelectorAll('#filters .chip[data-status], #filters .chip[data-flag]')) {
-        const status = chip.dataset.status, flag = chip.dataset.flag;
-        chip.setAttribute('aria-pressed', String(status ? statuses.has(status) : flags.has(flag)));
-        // The finish test passes every non-active campaign, so its count is the active ones that can finish.
-        setText(chip.querySelector('.count'), String(campaigns.filter(c => status ? campaignState(c) === status : flag === 'finish' ? campaignState(c) === 'active' && c.can_finish : FLAG_TEST[flag](c)).length));
-    }
-    const list = campaigns.filter(matches).sort((a, b) => compareCampaigns(a, b, target?.campaign_id));
-    // Only the cards shown, each with its texts that follow the clock: "3 d 4 h left" does not rebuild the page every minute.
-    const key = JSON.stringify([list.map(c => [c, campaignState(c), timeLeft(c.ends_at), timeLeft(c.starts_at), finishText(c)]), !campaigns.length, [...openRewards], [...openChannels], [...channelDrafts.keys()], target?.campaign_id, miner.game_order, miner.ignored_rewards, miner.blocked_channels, watchingText()]);
-    fill('campaigns-body', key, () => {
-        // A card outside the view is not laid out (styles.css), so it starts with the height of the card it replaces: the page does not move.
-        const heights = new Map([...cards].map(([id, card]) => [id, card.getBoundingClientRect().height]));
-        cards = new Map(list.map(c => [c.id, renderCampaign(c, target?.campaign_id === c.id)]));
-        for (const [id, card] of cards) if (heights.get(id)) card.style.setProperty('--tall', heights.get(id) + 'px');
-        if (cards.size) return [...cards.values()];
-        return [el('p', campaigns.length ? 'No campaigns match these filters.' : 'No campaigns yet. New drops appear here after the next refresh.', { class: 'empty' })];
-    });
+// Opens a row for a button in it, with the focus on the first reward that can be ignored or taken back.
+function showRewards(c) {
+    openRows.add(c.id);
+    renderCampaigns();
+    listRows().find(li => li.ids.includes(c.id))?.querySelector('.gifts button')?.focus();
 }
+
+// The middle column of a row that waits for the owner: what is wrong and the button that solves it.
+function needWhat(list) {
+    const c = list[0];
+    if (c.needs === 'refused') {
+        // Another reason comes first when the refused reward was the last one.
+        const text = c.skip_code === 'refused' ? 'Kick refused a claim. Ignore that reward to mine the rest.' : 'Kick refused the claim. Ignore the reward to hide this.';
+        const button = el('button', 'Show rewards', { type: 'button', class: 'small act', 'aria-label': 'Show rewards of ' + c.name, 'data-fk': 'sr' + c.id });
+        button.addEventListener('click', () => showRewards(c));
+        return [el('p', text, { class: 'warn' }), button];
+    }
+    const waits = 'A finished reward waits for this link' + (campaignState(c) === 'expired' ? '. It is lost when the grace period ends' : '');
+    const href = safeUrl(c.connect_url || c.link_url);
+    const text = c.connect_url ? linkText(c) : `Link ${c.organization || 'your account'} to mine ${list.length > 1 ? list.length + ' campaigns' : 'it'}`;
+    return [el('p', c.connect_url ? waits : skipText('link', c), { class: 'warn' }), ...(href ? [linkButton(c, text, href)] : [])];
+}
+
+// Why a campaign is not mined, and the link or button that undoes it.
+const OUT_LINK = { game_not_listed: ['Change the list', '#settings/mining'], channels_blocked: ['Unblock a channel', '#settings/skip'] };
+function outWhat(c) {
+    const code = c.enabled ? skipCode(c) : '';
+    const text = !c.enabled ? 'You switched it off' : Object.hasOwn(SKIP_TEXT, code) ? skipText(code, c)
+        : c.game_id == null || !c.rewards.some(r => r.required > 0) ? 'Kick gives no game, rewards or minutes for it yet' : c.skip_reason || 'The miner looks at it at its next check';
+    const line = el('p', text);
+    if (code in OUT_LINK) line.append('. ', el('a', OUT_LINK[code][0], { href: OUT_LINK[code][1], 'data-fk': 'fix' + c.id }));
+    if (code === 'rewards_ignored') {
+        const button = el('button', 'Show ignored rewards', { type: 'button', class: 'link-btn', 'aria-label': 'Show ignored rewards of ' + c.name, 'data-fk': 'sr' + c.id });
+        button.addEventListener('click', () => showRewards(c));
+        line.append('. ', button);
+    }
+    return [line];
+}
+
+function laterWhat(c) {
+    const next = openReward(c);
+    if (!next) return [el('p', c.rewards.length ? SKIP_TEXT.rewards_ignored : 'Kick gives no rewards for it yet')];
+    const track = rewardTrack(c);
+    return [el('p', next.name), el('p', span(next.required).replaceAll(' ', NB), { class: 'togo' }), ...(track ? [track] : [])];
+}
+
+// The queue row of a campaign, or the same facts for one the queue leaves out: the watched one, and one that is tried again later.
+function queueRowOf(c) {
+    const { queue, target } = current, row = queue.find(q => q.id === c.id);
+    if (row) return row;
+    if (target?.campaign_id === c.id) return { watching: true, can_finish: c.can_finish, reward: target.reward, minutes: target.minutes, required: target.required };
+    const next = c.enabled && c.skip_code === 'uncredited' && openReward({ rewards: c.rewards.filter(r => r.minutes < r.required) });
+    return next ? { can_finish: c.can_finish, reward: next.name, minutes: next.minutes, required: next.required } : undefined;
+}
+
+// `row` is a campaignRow. The panel is always there for aria-controls, and only filled while it is open.
+function openingRow(ids, name, row, content) {
+    const li = el('li'), panel = el('div', null, { class: 'opened', id: name.getAttribute('aria-controls') });
+    li.ids = ids;
+    row.classList.add('opens');
+    panel.hidden = !content;
+    if (content) panel.append(...content);
+    li.append(row, panel);
+    return li;
+}
+function rowButton(text, key, open, press) {
+    const name = el('button', null, { type: 'button', class: 'row-name', title: text, 'aria-expanded': String(open), 'aria-controls': 'row-' + safeId(key), 'data-fk': 'nm' + key });
+    name.append(el('span', text));
+    name.addEventListener('click', press);
+    return name;
+}
+
+function inventoryRow(c, group) {
+    // A row that only misses its link was perhaps one of a sponsor row when the owner opened that.
+    const keys = c.needs === 'link' && !c.connect_url ? [c.id, 'sp:' + c.sponsor] : [c.id];
+    const typed = group !== 'ended' && channelDrafts.has(c.id);
+    const open = typed || keys.some(key => openRows.has(key));
+    const name = rowButton(c.name, c.id, open, () => {
+        if (typed && channelDrafts.has(c.id)) return $('ch-' + safeId(c.id)).focus();  // an unsaved change is not folded away
+        if (open) keys.forEach(key => openRows.delete(key));
+        else openRows.add(c.id);
+        renderCampaigns();
+    });
+    const q = ['needs', 'mining'].includes(group) ? queueRowOf(c) : undefined;
+    const game = ['muted', c.game || ''], warning = group === 'later' && startWarning(c);
+    let reason = q ? queueReason(c, q) : [warning ? ['warn', warning] : group === 'later' && !c.enabled ? ['muted', 'You switched it off'] : game];
+    if (group !== 'ended' && unusedPick(c)) reason = [...reason.filter(([, text]) => text !== game[1]), ['muted', 'Your channel pick is not used']];
+    const claimed = c.rewards.filter(r => r.claimed), inRow = ['mining', 'later'].includes(group), track = rewardTrack(c);
+    const side = inRow || group === 'out' && !c.enabled ? campaignSwitch(c) : null;
+    if (side && !inRow) side.classList.add('keep');
+    const options = {
+        needs: () => ({ what: needWhat([c]), gift: openReward(c) }),
+        mining: () => q ? {} : { what: [el('p', 'Watch time done, the miner claims it'), ...(track ? [track] : [])], gift: openReward(c) },
+        out: () => ({ what: outWhat(c), gift: null }),
+        later: () => ({ what: laterWhat(c), gift: openReward(c) }),
+        ended: () => ({ what: [el('p', `${claimed.length} of ${c.rewards.length} claimed`), ...(track ? [track] : [])], gift: claimed.at(-1) ?? c.rewards[0] ?? null }),
+    }[group]();
+    const place = current.queue.findIndex(row => row.id === c.id) + 1 || '';
+    const row = campaignRow(c, q, { place, name, reason, star: inRow || group !== 'ended' && c.preferred, side, ...options });
+    return openingRow([c.id], name, row, open && campaignPanel(c, group));
+}
+
+// Several campaigns that wait for the same link. `list` starts with the one that ends first.
+function sponsorRow(list) {
+    const c = list[0], key = 'sp:' + c.sponsor, open = openRows.has(key);
+    const name = rowButton(`${list.length} campaigns of ${c.organization || 'one sponsor'}`, key, open, () => {
+        if (!openRows.delete(key)) openRows.add(key);
+        renderCampaigns();
+    });
+    const games = [...new Set(list.map(x => x.game).filter(Boolean))].join(', ');
+    const row = campaignRow(c, undefined, { place: '', name, reason: [['muted', games]], what: needWhat(list), star: false, gift: null });
+    const items = el('ul', null, { class: 'members' });
+    if (open) for (const x of list) {
+        const item = el('li'), text = el('div');
+        text.append(el('p', x.name), el('p', timeLeft(x.ends_at) || 'No end date', { class: 'small muted' }));
+        item.append(picture(x.game_image, 48, 64, 'cover'), text, campaignSwitch(x, true));
+        items.append(item);
+    }
+    return openingRow(list.map(x => x.id), name, row, open && [items, el('p', 'Switch off the campaigns you do not want.', { class: 'small muted' })]);
+}
+
+const GROUP_HEAD = {
+    needs: ['Needs you', 'The miner cannot do these without you'],
+    mining: ['Mining order', 'From the top down'],
+    out: ['Not mined', 'Skipped because of a setting of yours'],
+    later: ['Starts later', ''],
+};
+function groupNode(name, rows) {
+    const list = el(name === 'mining' ? 'ol' : 'ul', null, { class: 'rows' });
+    if (name !== 'ended') {
+        const [title, line] = GROUP_HEAD[name], node = el('section', null, { class: name === 'out' ? 'group off' : 'group', 'data-group': name });
+        const head = el('div', null, { class: 'group-head' }), text = name === 'mining' && queueStateText() || line;
+        head.append(el('h3', title), ...(text ? [el('p', text)] : []));
+        if (name === 'mining') head.append(el('a', 'Change the game order', { href: '#settings/mining', 'data-fk': 'order' }));
+        list.append(...rows.map(row => row.length > 1 ? sponsorRow(row) : inventoryRow(row[0], name)));
+        node.append(head, list);
+        return node;
+    }
+    const node = el('details', null, { class: 'group-fold off', 'data-group': name }), summary = el('summary', null, { 'data-fk': 'ended' });
+    const claimed = rows.flat().reduce((n, c) => n + c.rewards.filter(r => r.claimed).length, 0);
+    summary.append(el('h3', 'Ended'), el('span', `${plural(rows.length, 'campaign')}, ${plural(claimed, 'reward')} claimed`, { class: 'small muted' }));
+    node.open = endedOpen ?? (chips.has('ended') || Boolean(search.trim()));
+    if (node.open) list.append(...rows.map(([c]) => inventoryRow(c, name)));
+    // The redraw opens it: its rows are only made while it is open.
+    summary.addEventListener('click', event => {
+        event.preventDefault();
+        endedOpen = !node.open;
+        renderCampaigns();
+    });
+    node.append(summary, list);
+    return node;
+}
+
+const shownRows = groups => visibleGroups(groups, { chips, flags, search, queue: current.queue, drafts: channelDrafts });
+// `keep`: the row in use stays where it is. Not for a new search or filter, which shows the list from its start.
+function renderCampaigns(keep = true) {
+    if (page !== 'inventory') return;  // showPage draws it
+    const { campaigns, target, miner, queue } = current;
+    const groups = groupCampaigns(current, lastStateAt), counts = groupCounts(groups, current);
+    for (const chip of document.querySelectorAll('#filters [aria-pressed]')) {
+        const { group, flag } = chip.dataset;
+        chip.setAttribute('aria-pressed', String(group ? chips.has(group) : flags.has(flag)));
+        setText(chip.querySelector('.count'), String(counts[group || flag]));
+    }
+    $('clear-filters').hidden = !(chips.size || flags.size || search.trim());
+    clearTimeout(holdTimer);
+    const wait = holdUntil - Date.now();
+    if (wait > 0) { holdTimer = setTimeout(() => renderCampaigns(keep), wait); return; }
+    const shown = shownRows(groups);
+    const key = JSON.stringify([shown, campaigns.length, queue, target?.campaign_id, [...openRows], [...channelDrafts.keys()], endedOpen, chips.has('ended'), search.trim(), miner.ignored_rewards,
+        miner.blocked_channels, miner.mine_unlinked, queueState(), lost, lost && lastStateAt, earns(), Math.floor(Date.now() / 60000)]);
+    const redraw = () => fill('campaigns-body', key, () => {
+        const nodes = GROUPS.filter(name => shown[name].length).map(name => groupNode(name, shown[name]));
+        if (nodes.length) return nodes;
+        if (!campaigns.length) return [el('p', 'No campaigns yet. New drops appear here after the next refresh.', { class: 'empty' })];
+        const box = el('div', null, { class: 'empty' }), button = el('button', 'Clear search and filters', { type: 'button', 'data-fk': 'cf' });
+        button.addEventListener('click', () => { clearFilters(); $('campaign-search').focus(); });
+        box.append(el('p', 'No campaigns match.'), button);
+        return [box];
+    });
+    if (keep) keepPlace(redraw); else redraw();
+}
+function filterCampaigns() {
+    lastIds = null;
+    endedOpen = null;
+    if (current) renderCampaigns(false);
+}
+function clearFilters() {
+    showAllCampaigns();
+    saveInventoryFilters();
+    filterCampaigns();
+}
+// A redraw between press and release would swallow the click.
+$('campaigns-body').addEventListener('pointerdown', () => holdRedraw(500), true);
+$('campaigns-body').addEventListener('submit', () => { holdUntil = 0; }, true);
+$('campaigns-body').addEventListener('click', event => {
+    holdUntil = 0;
+    lastIds = event.target.closest('.rows > li')?.ids ?? null;
+}, true);
 
 // ---- Facts under the verdict: what is watched, the daily case, other cases, the last claim and Discord. A fact without data is left out.
 function showLog(level) {
@@ -936,13 +1102,11 @@ function countLog(lines) {
     lines.forEach((line, i) => { const level = logLevelOf(line); if (level in counts && stamps[i] >= cutoff) counts[level]++; });
     return counts;
 }
-const LOG_KINDS = [['error', 'error', 'bad'], ['warn', 'warning', 'warn']];
+const LOG_KINDS = [['error', 'error'], ['warn', 'warning']];
 // The folded Log heading: the same counts as the card.
 function renderLogSum(counts) {
-    const parts = LOG_KINDS.filter(([level]) => counts[level]).map(([level, word, tone]) => el('span', plural(counts[level], word), { class: tone }));
-    const nodes = parts.length ? [...parts.flatMap((part, i) => i ? [', ', part] : [part]), ' in the last hour'] : ['No warnings or errors in the last hour'];
-    const sum = $('log-sum');
-    if (sum.textContent !== nodes.map(n => n.textContent ?? n).join('')) sum.replaceChildren(...nodes);
+    const parts = LOG_KINDS.filter(([level]) => counts[level]).map(([level, word]) => plural(counts[level], word));
+    setText($('log-sum'), (parts.join(', ') || 'No warnings or errors') + ' in the last hour');
 }
 function renderHealth(v) {
     if (kept('health')) return;
@@ -981,10 +1145,10 @@ function renderHealth(v) {
         }
         if (counts.warn || counts.error) {
             const line = el('small', 'Last hour: ');  // the counts cover the last 60 minutes of the log, not only this claim
-            for (const [level, word, tone] of LOG_KINDS) {
+            for (const [level, word] of LOG_KINDS) {
                 if (!counts[level]) continue;
                 const text = plural(counts[level], word);
-                const button = el('button', text, { type: 'button', class: 'link-btn', 'data-tone': tone, 'data-fk': 'log-' + level, 'aria-label': `${text} in the last hour, show in the log` });
+                const button = el('button', text, { type: 'button', class: 'link-btn', 'data-fk': 'log-' + level, 'aria-label': `${text} in the last hour, show in the log` });
                 button.addEventListener('click', () => showLog(level));
                 if (line.children.length) line.append(', ');
                 line.append(button);
@@ -994,38 +1158,36 @@ function renderHealth(v) {
             claim.push(el('small', 'No warnings or errors in the last hour of the log'));
         }
         rows.push(fact('Last claim', ...claim));
-        if (rejected) rows.push(fact('Discord', el('a', 'Discord webhook rejected', { href: '#settings', 'data-fk': 'discord-alert' })));
+        if (rejected) rows.push(fact('Discord', el('a', 'Discord webhook rejected', { href: '#settings/discord', 'data-fk': 'discord-alert' })));
         return rows;
     });
 }
 
 // ---- Channels panel: live channels of the current campaign, with a Watch button per row.
-const mark = (text, tone) => el('span', text, { class: 'mark', 'data-tone': tone || '' });
-
 // One state per channel: why a pick cannot be used says more than "Your pick", which the chip says already.
 function channelState(c, cooldownMin, unused) {
-    if (c.watching) return [watchingText(), lost ? '' : 'ok'];
-    if (c.blocked) return ['Blocked', 'bad'];
-    if (c.cooling) return [cooldownMin ? `On cooldown ${cooldownMin}${NB}min` : 'On cooldown', 'warn'];
+    if (c.watching) return [watchingText(), 'play'];
+    if (c.blocked) return ['Blocked'];
+    if (c.cooling) return [cooldownMin ? `On cooldown ${cooldownMin}${NB}min` : 'On cooldown', 'pause'];
     if (c.live === false) return ['Offline'];
-    if (c.override) return unused ? ['Pick not used', 'warn'] : ['Your pick'];
-    return c.live === null ? ['Not checked'] : null;
+    if (c.override) return [unused ? 'Pick not used' : 'Your pick'];
+    return c.live === null ? ['Not checked', 'ring'] : [];
 }
 
 function channelRow(c, target, cooldownMin, unused) {
-    const li = el('li', null, { class: 'channel-row' + (c.watching ? ' watching' : '') + (c.blocked || c.cooling ? ' unusable' : '') });
+    const [state, sign] = channelState(c, cooldownMin, unused);
+    const li = el('li', null, { class: 'channel-row' + (c.watching ? ' now' : '') + (c.blocked || c.cooling ? ' unusable' : '') });
     const body = el('div', null, { class: 'chan-body' });
     const line = el('div', null, { class: 'chan-line' });
     line.append(newTabLink(c.slug, safeUrl('https://kick.com/' + encodeURIComponent(c.slug)), { class: 'chan-name', 'data-fk': 'l:' + c.slug }));
-    const state = channelState(c, cooldownMin, unused);
-    if (state) line.append(mark(...state));
-    if (c.followed) line.append(mark('Followed'));
+    const words = [state, c.followed && 'Followed'].filter(Boolean).join(', ');
+    if (words) line.append(el('span', words, { class: 'small muted' }));
     body.append(line);
     const sub = [c.viewers != null && `${c.viewers.toLocaleString()} viewers`, c.title].filter(Boolean).join(', ');
     if (sub) body.append(el('p', sub, { class: 'chan-sub', title: c.title || '' }));
-    li.append(body);
+    li.append(sign ? mark(sign, c.watching && earns() ? 'live' : '') : el('span'), body);
     if (target && !c.watching && !c.blocked && !c.cooling && c.live !== false) {  // an offline channel cannot be watched
-        const watch = el('button', c.live === null ? 'Try' : 'Watch', { type: 'button', class: 'secondary small', 'aria-label': (c.live === null ? 'Try watching ' : 'Watch ') + c.slug, 'data-fk': 'w:' + c.slug });
+        const watch = el('button', c.live === null ? 'Try' : 'Watch', { type: 'button', class: 'bare small', 'aria-label': (c.live === null ? 'Try watching ' : 'Watch ') + c.slug, 'data-fk': 'w:' + c.slug });
         watch.addEventListener('click', async () => {
             const from = current.campaigns.find(x => x.id === target.campaign_id)?.channel_override;
             if (await post('/api/campaigns/' + encodeURIComponent(target.campaign_id), { channel: c.slug }, watch, 'The server did not accept that channel.')) {
@@ -1079,7 +1241,6 @@ function renderChannels() {
     if (pendingPick && (decided || pendingPick.campaign !== target?.campaign_id || Date.now() >= pendingPick.until)) endPendingPick();
     const switching = Boolean(pendingPick) && unused && isNew;
     setText(chip, switching ? 'Switching' : pick ? 'Your pick' : unused ? 'Pick not used' : 'Auto');
-    chip.dataset.tone = switching ? '' : pick ? 'ok' : unused ? 'warn' : '';
     $('channel-auto').hidden = !(pick || unused);
     const note = $('channels-note');
     note.hidden = !unused;
@@ -1098,8 +1259,7 @@ function renderChannels() {
     empty.hidden = channels.length > 0;
     if (!channels.length) {
         const why = signedOut ? 'Sign in to see channels' : idle ? 'No campaign is being mined' : 'No live channels found';
-        // The miner's reason often says the same ("No live channel ..."): show it once.
-        setText(empty, !idle && !signedOut && miner.reason ? (miner.reason.startsWith('No live channel') ? miner.reason : `${why}. ${miner.reason}`) : why);
+        setText(empty, !idle && !signedOut && miner.reason ? miner.reason : why);
     }
     $('channels-list').parentNode.hidden = !channels.length;
     // The folded heading: the watched channel and how many others could be watched.
@@ -1108,7 +1268,7 @@ function renderChannels() {
     setText($('channels-sum'), !channels.length ? empty.textContent
         : !watched ? `${others} live` : others ? `${watched}, ${others} more live` : watched);
     const minutes = new Map(cooldowns.map(c => [c.slug.toLowerCase(), Math.ceil(c.seconds_left / 60)]));
-    fill('channels-list', JSON.stringify([channels, target?.campaign_id, [...minutes], unused && !switching, lost, watchingText()]), () => [...channels].sort((a, b) => (b.watching - a.watching) || (LIVE_RANK.get(a.live) ?? 1) - (LIVE_RANK.get(b.live) ?? 1))
+    fill('channels-list', JSON.stringify([channels, target?.campaign_id, [...minutes], unused && !switching, earns(), watchingText()]), () => [...channels].sort((a, b) => (b.watching - a.watching) || (LIVE_RANK.get(a.live) ?? 1) - (LIVE_RANK.get(b.live) ?? 1))
         .map(c => channelRow(c, target, minutes.get(c.slug.toLowerCase()), unused && !switching)));
 }
 $('channel-auto').addEventListener('click', async event => {
@@ -1152,27 +1312,31 @@ const SKIP_TEXT = {
     refused: 'Kick refused a claim',
 };
 
-function queueWarning(c, q) {
+const skipText = (code, c) => SKIP_TEXT[code].replace('{game}', () => c.game || 'its game').replace('{sponsor}', () => c.organization || 'sponsor');
+
+// Why a row stands where it does, as [tone, text]. Amber only when the owner must act or a reward is lost.
+function queueNote(c, q) {
     // The settings are saved before the watch ends, so a paused state can still carry the last search's reasons.
-    if (!queueState() && Object.hasOwn(SKIP_TEXT, c.skip_code)) {
-        return SKIP_TEXT[c.skip_code].replace('{game}', () => c.game || 'its game').replace('{sponsor}', () => c.organization || 'sponsor');
+    // The one about minutes that never came is older than that, and says why the row has no number.
+    if ((!queueState() || c.skip_code === 'uncredited') && Object.hasOwn(SKIP_TEXT, c.skip_code)) {
+        return [['link', 'refused'].includes(c.skip_code) ? 'warn' : 'muted', skipText(c.skip_code, c)];
     }
-    if (!q) return '';
-    if (!q.can_finish) return `Will not finish: needs ${span(q.required - q.minutes)}`;
+    if (!q) return null;
+    if (!q.can_finish) return ['warn', `Will not finish: needs ${span(q.required - q.minutes)}`];
     if (q.at_risk) {
-        if (q.reach) return q.blocker ? `Reaches only ${q.reach}: ${q.blocker} goes first` : `Reaches only ${q.reach} before it ends`;
-        return q.blocker ? `Reaches no reward: ${q.blocker} goes first` : 'Reaches no reward before it ends';
+        if (q.watching && !queueState()) return ['muted', `Fine while ${q.blocker ? `${q.blocker} has` : 'the campaigns above it have'} no live channel`];
+        return ['warn', (q.reach ? `Reaches only ${q.reach}` : 'Reaches no reward') + (q.blocker ? `: ${q.blocker} goes first` : ' before it ends')];
     }
-    return q.urgent ? 'Moved up: ends soon' : '';
+    return q.urgent ? ['muted', 'Moved up: ends soon'] : null;
 }
-// The second line of a row as [tone, text]; two only for a watched row with a warning.
+// The second line of a row as [tone, text]; two only for a watched row with a note.
 function queueReason(c, q) {
-    const warning = queueWarning(c, q);
+    const note = queueNote(c, q);
     if (q?.watching && !queueState()) {
-        const now = [verdict().tone === 'ok' ? 'ok' : 'muted', lost ? watchingText() : 'Watching now'];  // never greener than the card
-        return warning ? [now, ['warn', warning]] : [now];
+        const now = ['', lost ? watchingText() : 'Watching now'];
+        return note ? [now, note] : [now];
     }
-    return [warning ? ['warn', warning] : ['muted', c.game || '']];
+    return [note ?? ['muted', c.game || '']];
 }
 
 function svgNode(tag, attrs) {
@@ -1191,15 +1355,15 @@ function rewardTrack(c) {
     const node = el('div', null, { class: 'track', role: 'img', 'aria-label': `${claimed} of ${c.rewards.length} rewards claimed, ${done} of ${max} min watched` });
     const svg = svgNode('svg', { 'aria-hidden': 'true', focusable: 'false' });
     const at = minutes => (minutes / max * 100).toFixed(2) + '%';
-    svg.append(svgNode('rect', { class: 'done', x: 0, y: 4, height: 6, rx: 3, width: at(done) }));
+    svg.append(svgNode('rect', { class: 'bed', y: 2, height: 4, width: '100%' }), svgNode('rect', { class: 'done', y: 2, height: 4, width: at(done) }));
     const ends = c.ends_at ? Date.parse(c.ends_at) : NaN;
-    if (ends > Date.now() && campaignState(c) !== 'expired') {  // dotted: what no longer fits, as can_finish in src/selection.py
+    if (ends > Date.now() && campaignState(c) !== 'expired') {  // dashed: what no longer fits, as can_finish in src/selection.py
         const from = Math.max(Date.now(), c.starts_at ? Date.parse(c.starts_at) : 0);
         const reach = done + (ends - from + FINISH_GRACE_MS) / 60000;
-        if (reach < max) svg.append(svgNode('line', { class: 'miss', x1: at(reach), x2: '100%', y1: 7, y2: 7 }));
+        if (reach < max) svg.append(svgNode('line', { class: 'miss', x1: at(reach), x2: '100%', y1: 4, y2: 4 }));
     }
     for (const r of c.rewards.length > 8 ? [] : c.rewards) {
-        svg.append(svgNode('rect', { class: done >= r.required ? 'tick got' : 'tick', x: at(r.required), y: 0, width: 3, height: 14, rx: 1.5, transform: 'translate(-3 0)' }));
+        if (r.required < max) svg.append(svgNode('rect', { class: done >= r.required ? 'tick got' : 'tick', x: at(r.required), width: 2, height: 8 }));
     }
     node.append(svg);
     return node;
@@ -1210,32 +1374,51 @@ function starButton(c) {
         type: 'button', class: 'star', 'aria-label': 'Mine first: ' + c.name, title: 'Mine first', 'aria-pressed': String(c.preferred), 'data-fk': 'star' + c.id,
     });
     star.append(icon('star'));
-    star.addEventListener('click', () => saveCampaign(c, { preferred: star.getAttribute('aria-pressed') !== 'true' }, star));
+    star.addEventListener('click', async () => {
+        if (star.getAttribute('aria-disabled') === 'true') return;  // the first press is still being saved
+        const notice = starNotice = { id: c.id, rev: Infinity };
+        const saved = await saveCampaign(c, { preferred: star.getAttribute('aria-pressed') !== 'true' }, star);
+        if (starNotice !== notice) return;  // a newer press
+        if (!saved) { starNotice = null; return; }
+        notice.rev = minSettingsRev;
+        tellStar();
+    });
     return star;
 }
+// A star moves its row, so the notice bar says where it went: once, with the first state that was made after the save.
+let starNotice = null;  // { id, rev }: rev is the save's revision, Infinity until the server answered
+function tellStar() {
+    if (!starNotice || current.miner.settings_rev < starNotice.rev) return;
+    const place = current.queue.findIndex(q => q.id === starNotice.id) + 1;
+    starNotice = null;
+    notify(place ? `Now number ${place} in the queue` : 'Saved');
+}
 
+const rewardOf = (c, q) => c.rewards.find(r => r.name === q.reward && r.required === q.required);
 // `q` is the campaign's queue row, if it has one. `name` is the element that holds the name.
-function campaignRow(c, q, { place, name }) {
-    const reasons = queueReason(c, q);
-    // Green only for a watched row without a warning.
-    const row = el('div', null, { class: reasons.length === 1 && reasons[0][0] === 'ok' ? 'row watching' : 'row' });
-    const why = el('p');
-    reasons.forEach(([tone, text], i) => why.append(...(i ? ['. '] : []), el('span', text, { class: tone })));
-    if (c.game && reasons[0][1] === c.game) { why.className = 'game'; why.title = c.game; }  // only names are cut off
+// Inventory has other words for some groups: `reason` as from queueReason, `what` for the middle column, `gift` for the
+// reward in the picture (null: none), no star, and `side`, the switch after it.
+function campaignRow(c, q, { place, name, reason = queueReason(c, q), what: words, gift = q && rewardOf(c, q), star = true, side }) {
+    const row = el('div', null, { class: 'row' + (q?.watching && !queueState() ? ' now' : '') + (q?.watching && earns() ? ' watching' : '') });
+    const why = el('p', null, { class: 'why' });
+    if (q?.watching && !queueState()) why.append(mark('play', earns() ? 'live' : ''));
+    reason.forEach(([tone, text], i) => why.append(...(i ? ['. '] : []), el('span', text, { class: tone })));
     const who = el('div', null, { class: 'who' });
     who.append(name, why);
     const what = el('div', null, { class: 'what' });
-    if (q) what.append(el('p', `${q.reward}, ` + `${span(q.required - q.minutes)} to go`.replaceAll(' ', NB)));
-    const track = rewardTrack(c);
-    if (track) what.append(track);
+    const track = words ? null : rewardTrack(c);
+    what.append(...(words ?? [el('p', q.reward), el('p', `${span(q.required - q.minutes)} to go`.replaceAll(' ', NB), { class: 'togo' })]), ...(track ? [track] : []));
     const state = campaignState(c), upcoming = state === 'upcoming';
     const at = upcoming ? c.starts_at : c.ends_at;
     const minutes = (time(at) - Date.now()) / 60000;
-    const left = upcoming ? `Starts in ${span(minutes)}` : state !== 'active' ? 'Ended' : at && `${span(minutes)} left`;
-    const when = el('div', null, { class: 'when' });
-    if (left) when.append(el('b', left));
-    when.append(el('span', c.ends_at ? dayOf(at) : 'No end date'));
-    row.append(el('span', place, { class: 'pos' }), picture(c.game_image, 30, 40), who, what, when, starButton(c));
+    const left = upcoming ? `Starts in ${span(minutes)}` : c.status !== 'active' || minutes < 0 ? 'Ended' : at && `${span(minutes)} left`;
+    const when = el('div', null, { class: 'when', title: [['Starts', c.starts_at], ['Ends', c.ends_at]].filter(([, iso]) => iso).map(([word, iso]) => `${word} ${new Date(iso).toLocaleString()}`).join('\n') });
+    if (left) when.append(el('p', left));
+    when.append(el('p', c.ends_at ? dayOf(at) : 'No end date', { class: 'date' }));
+    const art = gift === null ? el('span', null, { class: 'gift' }) : picture(gift?.image_url, 40, 40, 'gift');
+    row.append(el('span', place, { class: 'pos' }), picture(c.game_image, 48, 64, 'cover'), who, art, what, when);
+    if (star) row.append(starButton(c));
+    if (side) row.append(side);
     return row;
 }
 
@@ -1247,8 +1430,10 @@ function renderQueue() {
     setText(line, text);
     line.hidden = !text;
     $('queue-empty').hidden = queue.length > 0;
+    const off = current.campaigns.some(c => !c.enabled && ['active', 'upcoming'].includes(campaignState(c)));
+    setText($('queue-empty'), off ? 'Nothing is queued. Switch on a campaign in Inventory.' : 'Nothing is queued.');
     const rows = queueAll ? queue : queue.slice(0, QUEUE_ROWS);
-    const key = JSON.stringify([rows, rows.map(q => campaignById(q.id)), queueState(), lost, lost && lastStateAt, verdict().tone, Math.floor(Date.now() / 60000)]);
+    const key = JSON.stringify([rows, rows.map(q => campaignById(q.id)), queueState(), lost, lost && lastStateAt, earns(), Math.floor(Date.now() / 60000)]);
     fill('queue-list', key, () => rows.map((q, i) => {
         const name = el('a', null, { class: 'row-name', href: '#inventory/' + encodeURIComponent(q.id), title: q.name, 'data-fk': 'q:' + q.id });
         name.append(el('span', q.name));
@@ -1284,14 +1469,15 @@ function renderUpNext() {
     const list = current.campaigns.filter(c => campaignState(c) === 'upcoming' && c.starts_at && new Date(c.starts_at) <= soon)
         .sort((a, b) => time(a.starts_at) - time(b.starts_at));
     $('upnext').hidden = !list.length;
-    const rows = list.map(c => [c, startsText(c.starts_at).replace(/^starts /, ''), startWarning(c)]);
-    const key = JSON.stringify([current.miner.mine_unlinked, rows.map(([c, when, warning]) => [c.id, c.name, c.game, c.starts_at, when, warning])]);
-    fill('upnext-list', key, () => rows.map(([c, when, warning]) => {
-        const what = el('span', c.name);
-        if (c.game) what.append(' \u00b7 ', el('span', c.game, { class: 'muted' }));
+    const rows = list.map(c => [c, timeLeft(c.starts_at).replace(/ left$/, ''), startWarning(c)]);
+    const key = JSON.stringify([current.miner.mine_unlinked, rows.map(([c, left, warning]) => [c.id, c.name, c.game, c.game_image, c.starts_at, left, warning])]);
+    fill('upnext-list', key, () => rows.map(([c, left, warning]) => {
+        const what = el('div'), when = el('div', null, { class: 'when', title: 'Starts ' + new Date(c.starts_at).toLocaleString() });
+        what.append(el('b', c.name), el('p', c.game, { class: 'small muted' }));
+        if (warning) what.append(el('p', warning, { class: 'small warn' }));
+        when.append(el('p', left === 'ended' ? 'now' : 'in ' + left), el('p', clockAt(c.starts_at), { class: 'small muted' }));
         const item = el('li');
-        item.append(el('b', when, { title: 'Starts ' + new Date(c.starts_at).toLocaleString() }), what);
-        if (warning) item.append(el('span', warning, { class: 'warn' }));
+        item.append(picture(c.game_image, 48, 64, 'cover'), what, when);
         return item;
     }));
 }
@@ -1307,17 +1493,17 @@ function renderSponsors() {
         groups.set(c.organization, group);
     }
     const list = [...groups.values()].sort((a, b) => b.waiting - a.waiting || a.name.localeCompare(b.name));
-    for (const group of list) group.campaigns.sort((a, b) => compareCampaigns(a, b, null));
+    for (const group of list) group.campaigns.sort(compareCampaigns);
     $('sponsors').hidden = !list.length;
-    const count = list.length ? `(${list.length})` : '';
-    if ($('sponsors-count').textContent !== count) $('sponsors-count').textContent = count;
+    const waits = list.filter(g => g.waiting).length;
+    setText($('sponsors-count'), plural(list.length, 'sponsor') + (waits ? `, ${plural(waits, 'claim')} waiting` : ''));
     const key = JSON.stringify(list.map(g => [g.name, g.waiting, g.campaigns.map(c => [c.id, c.name, c.game, c.link_url])]));
     fill('sponsors-body', key, () => list.map(group => {
         const item = el('li');
         const head = el('div', null, { class: 'sponsor-head' });
         head.append(el('strong', group.name));
-        if (group.waiting) head.append(pill('Claim waiting', 'warn'));
-        const link = newTabLink(`Link ${group.name} account`, safeUrl(group.campaigns[0].link_url), { class: 'button secondary', 'data-fk': 'sp' + group.name });
+        if (group.waiting) head.append(marked('warning', 'warn', 'Claim waiting'));
+        const link = newTabLink(`Link ${group.name} account`, safeUrl(group.campaigns[0].link_url), { class: 'button', 'data-fk': 'sp' + group.name });
         link.append(icon('ext'));
         head.append(link);
         const names = el('ul', null, { class: 'muted' });
@@ -1365,7 +1551,7 @@ function setHistoryStatus(text, retry) {
         box.replaceChildren(text);
         if (hadFocus) box.focus({ preventScroll: true });
         if (retry) {
-            const button = el('button', 'Retry', { type: 'button', class: 'secondary' });
+            const button = el('button', 'Retry', { type: 'button' });
             button.addEventListener('click', loadHistory);
             box.append(' ', button);
         }
@@ -1377,6 +1563,7 @@ const localDay = date => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pa
 
 // An opened case has no game; it is shown, filtered and totalled as "Case".
 const historyGame = c => c.game || (c.source === 'case' ? 'Case' : '');
+const historyReward = c => c.source === 'case' && c.reward === 'see kick.com' ? 'Reward shown on kick.com' : c.reward;
 
 function historyFiltered() {
     const game = $('history-game').value.trim().toLowerCase();
@@ -1387,8 +1574,17 @@ function historyFiltered() {
 
 // Kick drops FAQ: an item can take up to 10 minutes to arrive after a claim.
 const DELIVERY_WINDOW = 10 * 60 * 1000;
-const FULL_DATE = new Intl.DateTimeFormat([], { dateStyle: 'short', timeStyle: 'short' }), SHORT_DATE = new Intl.DateTimeFormat([], { dateStyle: 'short' });
-const formatDate = (format, date) => isNaN(date) ? 'Invalid Date' : format.format(date);  // format() throws on an unreadable date, toLocaleString did not
+// Made once: a new format for each of a thousand rows is slow.
+const DAY = { weekday: 'short', day: 'numeric', month: 'short' };
+const DAY_FORMAT = new Intl.DateTimeFormat([], DAY), YEAR_FORMAT = new Intl.DateTimeFormat([], { ...DAY, year: 'numeric' }), TIME_FORMAT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
+// The day stands out on its first row only, so the days can be counted at a glance.
+function whenCell(iso, date, newDay) {
+    const cell = el('td', null, { role: 'cell', class: 'c-when' }), time = stamp('', iso);
+    if (isNaN(date)) time.append('Invalid Date');  // format() throws on an unreadable date
+    else time.append(el('b', (date.getFullYear() === new Date().getFullYear() ? DAY_FORMAT : YEAR_FORMAT).format(date), { class: newDay ? '' : 'same' }), ' ', TIME_FORMAT.format(date));
+    cell.append(time);
+    return cell;
+}
 let deliveryTimer;
 // The delivery note of a fresh claim goes when its window is over; a hidden tab catches up when it shows again.
 function deliveryOver() {
@@ -1397,26 +1593,23 @@ function deliveryOver() {
     else renderHistory();
 }
 
-function historyRow(c, fresh) {
+function historyRow(c, fresh, newDay) {
     const row = el('tr', null, { role: 'row' });
     const cellOf = (content, cls) => el('td', content, { role: 'cell', class: cls });
+    const when = whenCell(c.at, c.when, newDay);
     // Rewards claimed outside the miner are stored with the time the miner first saw them.
-    const when = cellOf(null, 'c-when');
-    if (c.source === 'kick') when.append(el('span', 'First seen ', { class: 'muted' }));
-    const time = stamp('', c.at);
-    time.append(el('span', formatDate(FULL_DATE, c.when), { class: 'd-full' }), el('span', formatDate(SHORT_DATE, c.when), { class: 'd-short' }));
-    when.append(time);
+    if (c.source === 'kick') when.append(el('small', 'First seen'));
     const cell = cellOf(null, 'c-drop');
     const drop = el('div', null, { class: 'drop' });
-    drop.append(picture(c.image, 28, 28));
+    drop.append(picture(c.image, 48, 48, 'gift'));
     const words = el('span', null, { class: 'drop-text' });
-    words.append(el('span', c.source === 'case' && c.reward === 'see kick.com' ? 'Reward shown on kick.com' : c.reward));
-    if (fresh) words.append(el('span', 'Delivery can take up to 10 minutes', { class: 'muted note' }));
+    words.append(el('span', historyReward(c)));
+    if (fresh) words.append(el('small', 'Delivery can take up to 10 minutes'));
     drop.append(words);
     cell.append(drop);
     const minutes = cellOf(c.minutes ?? '\u2014', `num c-min${c.minutes == null ? ' none' : ''}`);
     if (c.minutes != null) minutes.append(el('span', ' min', { class: 'unit' }));
-    row.append(when, cell, cellOf(historyGame(c) || '\u2014', 'c-game'), cellOf(c.campaign, 'c-camp'), minutes);
+    row.append(when, cell, cellOf(historyGame(c) || '\u2014', `c-game${historyGame(c) ? '' : ' none'}`), cellOf(c.campaign, 'c-camp'), minutes);
     return row;
 }
 
@@ -1435,10 +1628,13 @@ function renderHistory() {
     else setHistoryStatus('');
     $('history-export').setAttribute('aria-disabled', String(!rows.length));
     $('history-table').closest('.table-wrap').hidden = !rows.length;
+    let day;
     for (const c of rows) {
+        const newDay = c.day !== day;  // compared with the row above it, which a filter can take away
+        day = c.day;
         const left = c.source === 'miner' ? DELIVERY_WINDOW - (Date.now() - c.when) : 0, fresh = left > 0;
         if (fresh) soonest = Math.min(soonest, left);
-        if (!c.row || c.fresh !== fresh) Object.assign(c, { row: historyRow(c, fresh), fresh });  // a kept row is not built again while filtering
+        if (!c.row || c.fresh !== fresh || c.newDay !== newDay) Object.assign(c, { row: historyRow(c, fresh, newDay), fresh, newDay });  // a kept row is not built again while filtering
     }
     $('history-body').replaceChildren(...rows.map(c => c.row));
     // setTimeout fires at once above 2**31-1 ms (about 24.8 days); the next render reschedules.
@@ -1452,9 +1648,12 @@ function renderStats(rows) {
     const perGame = new Map();
     for (const c of rows) {
         const name = historyGame(c) || 'Unknown game';
-        const g = perGame.get(name) || { drops: 0, minutes: 0 };
+        const g = perGame.get(name) || { drops: 0, minutes: 0, campaigns: new Map() };
         g.drops += 1;
-        g.minutes += c.minutes || 0;
+        // Kick keeps one watch-time counter per campaign: its longest reward holds the minutes of the others.
+        const id = c.campaign_id ?? c.campaign, before = g.campaigns.get(id) || 0, most = Math.max(before, c.minutes || 0);
+        g.minutes += most - before;
+        g.campaigns.set(id, most);
         perGame.set(name, g);
     }
     const stats = el('table', null, { class: 'history stats' });
@@ -1483,7 +1682,7 @@ function toCsv(rows) {
     const lines = [['Date and time', 'Date kind', 'Drop', 'Game', 'Campaign', 'Minutes', 'Claimed on Kick']];
     for (const c of rows) {
         lines.push([isNaN(c.when) ? c.at : `${c.day} ${pad(c.when.getHours())}:${pad(c.when.getMinutes())}`,
-            c.source === 'kick' ? 'first_seen' : 'claimed', c.reward, c.game || '', c.campaign, c.minutes ?? '', c.source === 'kick' ? 'yes' : 'no']);
+            c.source === 'kick' ? 'first_seen' : 'claimed', historyReward(c), historyGame(c), c.campaign, c.minutes ?? '', c.source === 'kick' ? 'yes' : 'no']);
     }
     return '\ufeff' + lines.map(line => line.map(csvCell).join(',')).join('\r\n') + '\r\n';
 }
@@ -1503,17 +1702,19 @@ function exportCsv() {
 }
 
 // The level token of the log format in src/__main__.py: "<date> <time> LEVEL name: message".
-const LOG_TONE = { error: 'bad', warn: 'warn' };
 function logLevelOf(line) {
     if (/^\S+ \S+ (ERROR|CRITICAL) /.test(line)) return 'error';
     return /^\S+ \S+ WARNING /.test(line) ? 'warn' : 'info';
 }
 
-// "2025-01-01 12:00:00,000 INFO dev: message" -> "12:00:00 INFO message"; the download keeps the raw line.
-const LOG_LINE = /^\S+ (\d{2}:\d{2}:\d{2})\S* (\S+) \S+?: ([\s\S]*)$/;
-function shortLine(line) {
-    const m = LOG_LINE.exec(line);
-    return m ? `${m[1]} ${m[2]} ${m[3]}` : line;
+// "2025-01-01 12:00:00,000 WARNING dev: message" -> "12:00:00", "Warning: message"; the download keeps the raw line.
+const LOG_LINE = /^\S+ (\d{2}:\d{2}:\d{2})\S* \S+ \S+?: ([\s\S]*)$/;
+const LOG_WORD = { error: 'Error: ', warn: 'Warning: ' };
+function logLine(line) {
+    const level = logLevelOf(line), m = LOG_LINE.exec(line);
+    const node = el('span', null, { 'data-level': level, ...(level === 'error' && { class: 'bad' }) });
+    node.append(...(m ? [el('time', m[1] + ' '), (LOG_WORD[level] ?? '') + m[2]] : [line]));
+    return node;
 }
 
 function setLogStatus(text) {
@@ -1544,13 +1745,10 @@ function renderLog(lines) {
     while (!logShifted(logOld, lines, s)) s++;
     const fresh = lines.slice(logOld.length - s);
     if (!s && !fresh.length && logShownLevel === logLevel) return;
-    for (const chip of document.querySelectorAll('#log-filters .chip')) chip.setAttribute('aria-pressed', String(chip.dataset.level === logLevel));
+    for (const chip of document.querySelectorAll('#log-filters button')) chip.setAttribute('aria-pressed', String(chip.dataset.level === logLevel));
     const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
     for (const span of logSpans.splice(0, s)) span.remove();
-    const spans = fresh.map(line => {
-        const level = logLevelOf(line), tone = LOG_TONE[level];
-        return el('span', shortLine(line), { 'data-level': level, ...(tone && { class: tone }) });
-    });
+    const spans = fresh.map(logLine);
     log.append(...spans);
     logSpans.push(...spans);
     logOld = lines;
@@ -1589,7 +1787,7 @@ matchMedia('(min-width: 900px)').addEventListener('change', event => {
 });
 
 $('log-filters').addEventListener('click', event => {
-    const chip = event.target.closest('.chip');
+    const chip = event.target.closest('button');
     if (!chip || !LOG_LEVELS.includes(chip.dataset.level)) return;
     logLevel = chip.dataset.level;
     remember('kdm.log', { level: logLevel });
@@ -1632,26 +1830,72 @@ async function startHelper(event) {
 }
 $('kick-helper-start').addEventListener('click', startHelper);
 
-// state.session comes from the server; an older server sends none.
-function renderSession(session) {
+// state.session comes from the server; an older server sends none, or no signed_in.
+const hasSession = state => state.miner.state !== 'needs_login' && state.session?.signed_in !== false;
+// needsLogin: the sign-in panel is on Main. Paused and stopped come first in the miner, so without a session the panel can also be here.
+function renderSession(session, needsLogin) {
+    const out = $('kick-signed-out'), where = needsLogin ? 'main' : hasSession(current) ? '' : 'here';
+    if ((out.dataset.where ?? '') !== where) {
+        out.dataset.where = where;
+        out.replaceChildren(...(where === 'main' ? ['Signed out. ', el('a', 'Sign in on Main', { href: '#main' })]
+            : where ? ['Signed out. Use Replace the session below, or resume mining for the sign-in window on Main.'] : []));
+        out.hidden = !where;
+    }
+    if (where) session = null;
     const when = session?.expires ? new Date(session.expires) : null;
     const soon = when && when - Date.now() < 3 * 24 * 3600 * 1000;
     const expiry = $('kick-session-expiry');
-    const verb = when && when <= Date.now() ? 'expired on' : 'expires';
-    setText(expiry, !session ? '' : when ? `Session ${verb} ${when.toLocaleString()}.` : 'Session expiry: unknown.');
-    expiry.classList.toggle('skip-note', Boolean(soon));
+    const verb = when && when <= Date.now() ? 'Session expired on' : 'Signed in. Session expires';
+    setText(expiry, !session ? '' : when ? `${verb} ${when.toLocaleString()}.` : 'Signed in. Session expiry: unknown.');
+    expiry.classList.toggle('warn', Boolean(soon));
     expiry.classList.toggle('muted', !soon);
     setText($('kick-session-check'), session?.check ? `Last check: ${session.check}` : '');
 }
 
-function renderHeader(miner, v) {
-    // One pill for session and miner state, from the same verdict as the card. #status is a live region: write it only when its text changed, or every push re-announces it.
-    const statusBadge = $('status-badge');
-    if (statusBadge.textContent !== v.pill) {
-        statusBadge.textContent = v.pill;
-        statusBadge.title = v.pill;
+// What the Settings menu says under each name: section -> [text, tone]. The first match wins.
+function settingsSummaries({ miner, discord, session }, authEnabled, now) {
+    const day = (when, year) => when.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', ...year });
+    const some = (list, word) => `${list.length || 'no'} ${word}${list.length === 1 ? '' : 's'}`;
+    const { game_order: games, idle_channels: ranked } = miner;
+    const order = miner.mining_order === 'ending_soonest' ? 'Ending soonest first' : !games.length ? 'No list, by end time'
+        : games[0].name + ' first' + (games.length > 1 ? `, then ${games.length - 1} more` : '');
+    const skip = `${some(miner.blocked_channels, 'channel')}, ${some(miner.ignored_rewards, 'reward')}`;
+    const events = Object.values(discord.events), chosen = events.filter(Boolean).length;
+    const ends = session?.expires ? new Date(session.expires) : null;
+    return {
+        mining: [order + (miner.unlisted === 'skip' && games.length ? ', only my list' : ''), ''],
+        skip: [skip[0].toUpperCase() + skip.slice(1), ''],
+        idle: [(!miner.idle_watch ? 'Off' : ranked.length ? `On, ${ranked.length} ranked` : 'On, follows only') + (miner.open_cases ? '. Cases opened' : '. Cases not opened'), ''],
+        discord: discord.configured && discord.failing ? [`Webhook rejected (${discord.failing})`, 'warn']
+            : !discord.configured ? ['No webhook, nothing is sent', '']
+            : [chosen ? `On, ${chosen} of ${events.length} messages` : 'On, no messages chosen', ''],
+        kick: !hasSession({ miner, session }) ? ['Signed out', 'bad']
+            : !ends ? ['Signed in, expiry unknown', '']
+            : ends <= now ? ['Session expired', 'warn']
+            : ends - now < 3 * 24 * 3600 * 1000 ? ['Session ends ' + day(ends), 'warn']
+            : ['Signed in until ' + day(ends, { year: 'numeric' }), ''],
+        password: authEnabled === null ? ['', ''] : authEnabled ? ['Password set', ''] : ['No password set', 'warn'],
+    };
+}
+function renderSummaries() {
+    if (!current) return;
+    for (const [section, [text, tone]] of Object.entries(settingsSummaries(current, dashboardAuth.enabled, Date.now()))) {
+        const value = $('sum-settings-' + section);
+        setText(value, text);
+        value.dataset.tone = tone;
     }
-    statusBadge.dataset.tone = v.tone;
+}
+document.addEventListener('kdm-auth', renderSummaries);
+
+// One status for session and miner, from the same verdict as the card. #status is a live region: it is written only when it changed, or every push re-announces it.
+function showStatus(v) {
+    setText($('status-badge'), v.pill);
+    if ($('status').dataset.kind === v.kind) return;
+    $('status').dataset.kind = v.kind;
+    $('status').querySelector('.mark').replaceWith(mark(STATE_MARK[v.kind], v.tone));
+}
+function renderHeader(miner, v) {
+    showStatus(v);
     if (!kept('refreshed')) {
         drawnFrom.refreshed = current;
         const refreshed = $('refreshed');
@@ -1665,6 +1909,7 @@ function renderHeader(miner, v) {
         refreshed.title = miner.last_refresh ? new Date(miner.last_refresh).toLocaleString() : '';
     }
     const toggle = miningButton($('toggle'));
+    toggle.classList.toggle('primary', !miner.mining_enabled || isPaused());  // the one primary button of the page
     toggle.disabled = false;  // only the markup's initial disabled state; in-flight requests use aria-disabled
 }
 
@@ -1675,30 +1920,26 @@ function placeLoginPanel(needsLogin) {
     // One sign-in panel: prominent under the main card while signed out, in Settings otherwise.
     const panel = $('login');
     const slot = needsLogin ? $('now').parentNode : $('settings-kick-slot');
+    const hadFocus = panel.contains(document.activeElement);  // moving the panel drops the focus
+    $('login-title').hidden = !needsLogin;  // the summary of the fold names the panel
+    $('kick-replace').hidden = needsLogin;
     if (needsLogin ? panel.previousElementSibling !== $('now') : panel.parentNode !== slot) {
-        const hadFocus = panel.contains(document.activeElement);  // moving the panel drops the focus
         needsLogin ? $('now').after(panel) : slot.append(panel);
         panel.hidden = false;
-        if (hadFocus) (panel.closest('.page-body')?.hidden ? $('content') : $('login-title')).focus({ preventScroll: true });
+        // In Settings it lands in a fold that may be closed, so its summary takes the focus.
+        const next = needsLogin ? $('login-title') : $('kick-replace').firstElementChild;
+        if (hadFocus) (next.checkVisibility() ? next : $('content')).focus({ preventScroll: true });
     }
     panel.hidden = false;
-    $('login-title').textContent = needsLogin ? 'Sign-in window' : 'Kick sign-in';
-    $('kick-token-title').textContent = needsLogin ? 'Or paste your Kick session token' : 'Replace the session with a token';
-    // Same markup in two places: keep the outline consistent (h2/h3 under the page, h3/h4 inside Settings).
-    $('login-title').setAttribute('aria-level', needsLogin ? 2 : 3);
-    $('kick-token-title').setAttribute('aria-level', needsLogin ? 3 : 4);
-    $('kick-helper-title').setAttribute('aria-level', needsLogin ? 3 : 4);
+    $('kick-helper-title').textContent = needsLogin ? 'Or sign in with the desktop helper' : 'With the desktop helper';
+    $('kick-token-title').textContent = needsLogin ? 'Or paste your Kick session token' : 'With a session token';
 }
 
 function setLost(value) {
     lost = value;
     document.body.classList.toggle('stale', Boolean(lost));
     if (!lost) return;
-    if (!current) {  // the page opened without a connection: only the pill is there to say so
-        setText($('status-badge'), lost === 'offline' ? 'Connection lost' : 'Reconnecting');
-        $('status-badge').dataset.tone = lost === 'offline' ? 'bad' : '';
-        return;
-    }
+    if (!current) return showStatus({ ...LOST[lost], kind: lost });  // the page opened without a connection: only the header is there to say so
     const v = verdict();
     renderHeader(current.miner, v);
     if (page === 'main') { renderNow(v); renderChannels(); renderQueue(); }
@@ -1715,7 +1956,7 @@ function renderTick() {
     const { miner, session, claims_count: claimsCount, claims_latest: claimsLatest } = current;
     const v = verdict();
     renderHeader(miner, v);
-    renderSession(miner.state === 'needs_login' ? null : session);
+    if (page === 'settings') { renderSession(session, miner.state === 'needs_login'); renderSummaries(); }
     if (page === 'main') { renderNow(v); renderHealth(v); renderQueue(); renderUpNext(); }
     if (page === 'inventory') { renderCampaigns(); renderSponsors(); }
     if (page === 'history' && !historyError && `${claimsCount}|${claimsLatest}` !== historyKey) loadHistory();
@@ -1730,7 +1971,7 @@ function render(state) {
     const needsLogin = miner.state === 'needs_login';
     renderTick();
     placeLoginPanel(needsLogin);
-    loginPanel.update(login, !needsLogin);
+    loginPanel.update(login, !needsLogin, hasSession(state));
     $('pause-btn').hidden = !miner.mining_enabled || isPaused() || needsLogin;
     if ($('pause-btn').hidden) closePause(false);
     $('main-grid').classList.toggle('needs-login', needsLogin);
@@ -1741,10 +1982,11 @@ function render(state) {
         renderDiscord();
         for (const { id, key } of SWITCHES) if (!waiting[key]) $(id).checked = !!miner[key];
         renderLists();
-        renderFollowed();
+        loadFollowed();
     }
     renderReload();
     setText($('version'), 'Version ' + state.version);
+    tellStar();
     focusCampaign();
 }
 
@@ -1789,10 +2031,11 @@ function setReloadStatus(text) {
     if (box.textContent !== text) box.textContent = text;
 }
 function renderReload() {
-    if (reloadSince === undefined || current.miner.last_refresh === reloadSince) return;
+    const at = current.miner.last_refresh;  // null: a restarted server without a list yet
+    if (reloadSince === undefined || !at || at === reloadSince) return;
     reloadSince = undefined;
     clearTimeout(reloadTimer);
-    setReloadStatus('Updated ' + ago(current.miner.last_refresh));
+    setReloadStatus('Updated ' + ago(at));
     reloadTimer = setTimeout(() => setReloadStatus(''), 30000);
 }
 $('reload').addEventListener('click', async event => {
@@ -1809,11 +2052,12 @@ $('reload').addEventListener('click', async event => {
             reloadSince = undefined;
             const wait = Number((await response.json()).retry_after) || 30;
             setReloadStatus(`Try again in ${wait}${NB}s`);
+            reloadTimer = setTimeout(() => setReloadStatus(''), wait * 1000);
         } else if (!response.ok) {
             throw new Error(String(response.status));
         } else if (reloadSince !== undefined) {  // the new last_refresh may already have arrived
             // A stopped, paused or signed-out miner never refreshes: do not wait forever.
-            reloadTimer = setTimeout(() => { reloadSince = undefined; setReloadStatus('No new campaign list yet. Kick may not be answering, or the miner is stopped, paused or signed out.'); }, 20000);
+            reloadTimer = setTimeout(() => setReloadStatus('No new campaign list yet. Kick may not be answering, or the miner is stopped, paused or signed out.'), 20000);
         }
     } catch (_) {
         reloadSince = undefined;
@@ -1826,9 +2070,8 @@ $('reload').addEventListener('click', async event => {
 // ---- Mining priority: every change is saved at once; the list re-renders from the saved copy.
 // `change` gets the saved settings when its turn comes, so it adds to the click before it.
 async function saveMining(change, control, focusKey, statusId = 'priority-status') {
-    const status = $(statusId);
     const saved = await inTurn('mining', async () => {
-        status.textContent = '';
+        say($(statusId), '');
         const { miner } = current, patch = change(miner), next = { ...miner, ...patch };
         if (JSON.stringify(next) === JSON.stringify(miner)) return true;  // such as a second click on Remove
         const body = { game_order: next.game_order, unlisted: next.unlisted, order: next.mining_order, mine_unlinked: next.mine_unlinked };
@@ -1839,12 +2082,12 @@ async function saveMining(change, control, focusKey, statusId = 'priority-status
         return true;
     });
     renderPriority();
-    if (!saved) return;
+    if (!saved) return tellFailed(statusId, control);
     renderCampaigns();
     if (waiting.mining) return;  // the last click moves the focus and says Saved
     const moved = focusKey ? focusFk($('priority'), focusKey) : null;
     if (moved) { moved.focus(); moved.scrollIntoView({ block: 'nearest' }); }  // the focus alone does not scroll a button that already has it
-    say(status, 'Saved');
+    tellSaved(statusId);
 }
 
 // The list with the item at `at` one place up (-1) or down (1); the same list when it cannot move.
@@ -1858,10 +2101,10 @@ function shifted(list, at, by) {
 function priorityRow(game, index, order, games) {
     const item = el('li');
     const name = el('span', game.name, { class: 'gname' });
-    if (!games.has(game.id)) name.append(el('span', 'no campaign now', { class: 'muted' }));
+    name.append(el('span', games.get(game.id)?.count ? plural(games.get(game.id).count, 'campaign') : 'no campaign now', { class: 'muted' }));
     const actions = el('div', null, { class: 'row-actions' });
     const make = (iconName, label, key, disabled, run) => {
-        const button = el('button', null, { type: 'button', class: 'secondary icon-btn', 'aria-label': `${label} ${game.name}`, 'data-fk': key + game.id });
+        const button = el('button', null, { type: 'button', class: 'icon-btn', 'aria-label': `${label} ${game.name}`, 'data-fk': key + game.id });
         button.append(icon(iconName));
         if (disabled) button.setAttribute('aria-disabled', 'true');
         button.addEventListener('click', () => { if (!disabled) run(button); });
@@ -1877,17 +2120,23 @@ function priorityRow(game, index, order, games) {
             return edit(list => list.filter(g => g.id !== game.id), button, neighbour ? 'rm' + neighbour.id : 'add');
         }),
     );
-    item.append(el('span', String(index + 1), { class: 'rank' }), name, actions);
+    item.append(el('span', String(index + 1), { class: 'rank' }), picture(games.get(game.id)?.image, 36, 48, 'cover'), name, actions);
     return item;
 }
 
 function renderPriority() {
     const { game_order: order, unlisted, mining_order: miningOrder, mine_unlinked: mineUnlinked } = current.miner;
-    const games = new Map();  // game id -> name, for games with a current campaign
-    for (const c of current.campaigns) if (c.game_id != null && !games.has(c.game_id)) games.set(c.game_id, c.game || 'Game ' + c.game_id);
-    fill('priority-list', JSON.stringify([order, [...games.keys()]]), () => order.map((g, i) => priorityRow(g, i, order, games)));
-    $('priority-empty').hidden = order.length > 0;
-    const choices = [...games].filter(([id]) => !order.some(g => g.id === id)).sort((a, b) => a[1].localeCompare(b[1]));
+    const games = new Map();  // game id -> its name, cover and number of campaigns that have not ended
+    for (const c of current.campaigns) {
+        if (c.game_id == null) continue;
+        const game = games.get(c.game_id) ?? { name: c.game || 'Game ' + c.game_id, image: c.game_image, count: 0 };
+        if (['active', 'upcoming'].includes(campaignState(c))) game.count += 1;
+        games.set(c.game_id, game);
+    }
+    fill('priority-list', JSON.stringify([order, order.map(g => games.get(g.id))]), () => order.map((g, i) => priorityRow(g, i, order, games)));
+    $('priority-empty').hidden = order.length > 0 || unlisted === 'skip';
+    $('mining-empty-skip').hidden = order.length > 0 || unlisted !== 'skip';
+    const choices = [...games].map(([id, game]) => [id, game.name]).filter(([id]) => !order.some(g => g.id === id)).sort((a, b) => a[1].localeCompare(b[1]));
     const kept = $('priority-add').value;  // a rebuild would reset the choice
     fill('priority-add', JSON.stringify(choices), () => [el('option', choices.length ? 'Choose a game' : 'No other games in the campaigns', { value: '' }),
         ...choices.map(([id, name]) => el('option', name, { value: String(id) }))]);
@@ -1901,45 +2150,44 @@ function renderPriority() {
 $('priority-add-btn').dataset.fk = 'add';
 $('priority-add-btn').addEventListener('click', event => {
     const select = $('priority-add'), id = Number(select.value);
-    if (!select.value) { $('priority-status').textContent = 'Choose a game first.'; select.focus(); return; }
+    if (!select.value) { tell('priority-status', 'Choose a game first.', true); select.focus(); return; }
     const name = [...select.selectedOptions[0].textContent].slice(0, 100).join('');  // the server caps names at 100 characters
     const order = current.miner.game_order;
-    if (order.length >= 200) { $('priority-status').textContent = 'The list holds at most 200 games.'; return; }
+    if (order.length >= 200) return tell('priority-status', 'The list holds at most 200 games.', true);
     saveMining(({ game_order: list }) => ({ game_order: list.some(g => g.id === id) ? list : [...list, { id, name }] }), event.currentTarget, 'add');
 });
-const miningControl = (control, key, value) => control.addEventListener('change', () => {
+const miningControl = (control, key, value, statusId) => control.addEventListener('change', () => {
     const wanted = value(control);  // read now: the next click can change it before its turn
-    saveMining(() => ({ [key]: wanted }), control, null, 'mining-status');
+    saveMining(() => ({ [key]: wanted }), control, null, statusId);
 });
-for (const radio of document.querySelectorAll('input[name=unlisted]')) miningControl(radio, 'unlisted', r => r.value);
-for (const radio of document.querySelectorAll('input[name=mining-order]')) miningControl(radio, 'mining_order', r => r.value);
-miningControl($('mine-unlinked'), 'mine_unlinked', box => box.checked);
+for (const radio of document.querySelectorAll('input[name=unlisted]')) miningControl(radio, 'unlisted', r => r.value, 'unlisted-status');
+for (const radio of document.querySelectorAll('input[name=mining-order]')) miningControl(radio, 'mining_order', r => r.value, 'mining-status');
+miningControl($('mine-unlinked'), 'mine_unlinked', box => box.checked, 'unlinked-status');
 
 // ---- Switches saved at once (reward cases, daily session check, idle watch): the box returns to the saved state when the save fails.
 // The idle channel list is in LISTS below.
 function bindSwitch(id, path, key, statusId) {
     $(id).addEventListener('change', async event => {
-        const box = event.currentTarget, status = $(statusId), enabled = box.checked;
+        const box = event.currentTarget, enabled = box.checked;
         const saved = await inTurn(key, async () => {
-            status.textContent = '';
+            say($(statusId), '');
             if (!await post(path, { enabled }, box)) return false;
             current.miner[key] = enabled;
             return true;
         });
         if (waiting[key]) return;  // the last click decides
         box.checked = !!current.miner[key];
-        say(status, saved ? 'Saved' : '');
+        if (saved) tellSaved(statusId); else tellFailed(statusId, box);
     });
     return { id, key };
 }
 const SWITCHES = [
     bindSwitch('cases-open', '/api/settings/cases', 'open_cases', 'cases-status'),
     bindSwitch('session-check-on', '/api/settings/session-check', 'session_check', 'session-check-status'),
-    bindSwitch('idle-on', '/api/settings/idle-watch', 'idle_watch', 'idle-status'),
+    bindSwitch('idle-on', '/api/settings/idle-watch', 'idle_watch', 'idle-watch-status'),
 ];
 
 // ---- Discord webhook: the URL is write-only; the page only ever sees whether one exists and its last 4 characters.
-const discordStatus = $('discord-status');
 let discordBusy = false;
 function renderDiscord() {
     const d = current.discord;
@@ -1948,16 +2196,22 @@ function renderDiscord() {
     for (const id of ['discord-test', 'discord-remove']) $(id).hidden = !d.configured;
     $('discord-unsaved').hidden = d.configured;
     $('discord-mention-remove').hidden = !d.mention;
-    for (const box of document.querySelectorAll('#discord [data-event]')) {
+    for (const box of document.querySelectorAll('#discord-events [data-event]')) {
         if (!discordBusy && !queuedBoxes.has(box)) box.checked = !!d.events[box.dataset.event];  // a queued box is saved from what it shows
     }
     const alerts = [];
-    if (d.configured && d.failing) alerts.push(`Discord rejected the webhook (${d.failing}). Nothing is sent until you save a new URL or a test succeeds.`);
+    if (d.configured && d.failing) alerts.push(`Discord rejected the webhook (${d.failing}). Claims and alerts wait and are tried again every hour; save a new URL or send a test message to send them now.`);
+    else if (d.configured && d.waiting) alerts.push(`Discord does not take ${plural(d.waiting, 'message')} now. The miner tries again every minute.`);
     if (d.dropped) alerts.push('Some messages were dropped (too many at once).');
     setText($('discord-alert'), alerts.join(' '));
 }
-async function discordPost(path, body, button) {
-    if (discordBusy) return null;
+// `button` is the one that was pressed; a switch has none and waits for its turn (queuedBoxes).
+async function discordPost(path, body, statusId, button) {
+    if (discordBusy) {
+        if (button && button.getAttribute('aria-disabled') !== 'true') tell(statusId, 'Another change is still being saved. Try again.', true);
+        return null;
+    }
+    say($(statusId), '');
     const action = actionOf(path, body);
     discordBusy = true;
     button?.setAttribute('aria-disabled', 'true');
@@ -1981,55 +2235,55 @@ async function discordPost(path, body, button) {
 $('discord-form').addEventListener('submit', async event => {
     event.preventDefault();
     const input = $('discord-url'), url = input.value.trim();
-    if (!url) { say(discordStatus, 'Paste a webhook URL first.'); input.focus(); return; }
-    const result = await discordPost('/api/settings/discord', { url }, $('discord-save'));
+    if (!url) { tell('discord-status', 'Paste a webhook URL first.', true); input.focus(); return; }
+    const result = await discordPost('/api/settings/discord', { url }, 'discord-status', $('discord-save'));
     if (!result) return;
-    if (result.status === 200) { input.value = ''; say(discordStatus, 'Saved'); }
-    else if (result.status === 422) say(discordStatus, 'That is not a Discord webhook URL.');
-    else discordFailed(result.action, $('discord-save'));
+    if (result.status === 200) { if (input.value.trim() === url) input.value = ''; tellSaved('discord-status'); }  // not what was typed meanwhile
+    else if (result.status === 422) tell('discord-status', 'That is not a Discord webhook URL.', true);
+    else discordFailed('discord-status', result.action, $('discord-save'));
 });
 $('discord-mention-form').addEventListener('submit', async event => {
     event.preventDefault();
     const input = $('discord-mention'), mention = input.value.trim();
-    if (!mention) { say(discordStatus, 'Enter an id first'); input.focus(); return; }
-    const result = await discordPost('/api/settings/discord', { mention }, $('discord-mention-save'));
+    if (!mention) { tell('discord-mention-status', 'Enter an id first', true); input.focus(); return; }
+    const result = await discordPost('/api/settings/discord', { mention }, 'discord-mention-status', $('discord-mention-save'));
     if (!result) return;
-    if (result.status === 200) { input.value = ''; say(discordStatus, 'Saved'); }
-    else if (result.status === 400) say(discordStatus, 'That is not a Discord user id or & and a role id.');
-    else discordFailed(result.action, $('discord-mention-save'));
+    if (result.status === 200) { if (input.value.trim() === mention) input.value = ''; tellSaved('discord-mention-status'); }
+    else if (result.status === 400) tell('discord-mention-status', 'That is not a Discord user id or & and a role id.', true);
+    else discordFailed('discord-mention-status', result.action, $('discord-mention-save'));
 });
 $('discord-mention-remove').addEventListener('click', async () => {
     const button = $('discord-mention-remove');  // event.currentTarget is null after an await
-    const result = await discordPost('/api/settings/discord', { mention: '' }, button);
+    const result = await discordPost('/api/settings/discord', { mention: '' }, 'discord-mention-status', button);
     if (!result) return;
-    if (result.status !== 200) { discordFailed(result.action, button); return; }
-    say(discordStatus, 'Removed');
+    if (result.status !== 200) return discordFailed('discord-mention-status', result.action, button);
+    tell('discord-mention-status', 'Removed');
     $('discord-mention').focus();  // the Remove button hides with the state event
 });
 $('discord-test').addEventListener('click', async () => {
-    const result = await discordPost('/api/discord/test', {}, $('discord-test'));
+    const result = await discordPost('/api/discord/test', {}, 'discord-status', $('discord-test'));
     if (!result) return;
-    const { result: outcome, status } = result.data;
-    if (result.status === 409) say(discordStatus, 'Save a webhook first.');
-    else if (result.status === 429) say(discordStatus, 'Wait a few seconds before the next test.');
-    else if (result.status !== 200) discordFailed(result.action, $('discord-test'));
-    else if (outcome === 'ok') say(discordStatus, 'Test sent');
-    else if (outcome === 'rejected') say(discordStatus, `Discord rejected the webhook (${status})`);
-    else if (status) say(discordStatus, `Discord answered with status ${status}.`);
-    else say(discordStatus, 'Discord could not be reached.');
+    const { result: outcome, status } = result.data, failed = text => tell('discord-status', text, true);
+    if (result.status === 409) failed('Save a webhook first.');
+    else if (result.status === 429) failed('Wait a few seconds before the next test.');
+    else if (result.status !== 200) discordFailed('discord-status', result.action, $('discord-test'), 'The request failed. Try again.');
+    else if (outcome === 'ok') tell('discord-status', 'Test sent');
+    else if (outcome === 'rejected') failed(`Discord rejected the webhook (${status})`);
+    else if (status) failed(`Discord answered with status ${status}.`);
+    else failed('Discord could not be reached.');
 });
 $('discord-remove').addEventListener('click', async event => {
     if (!confirm('Remove the Discord webhook? No messages are sent until you save one again.')) return;
-    const result = await discordPost('/api/settings/discord', { remove: true }, $('discord-remove'));
+    const result = await discordPost('/api/settings/discord', { remove: true }, 'discord-status', $('discord-remove'));
     if (!result) return;
-    if (result.status !== 200) { discordFailed(result.action, $('discord-remove')); return; }
-    say(discordStatus, 'Removed');
+    if (result.status !== 200) return discordFailed('discord-status', result.action, $('discord-remove'));
+    tell('discord-status', 'Removed');
     $('discord-url').focus();  // the Remove button just hid
 });
 // The line beside the control keeps its text; the same failure also goes to the bar, where the owner is looking.
-function discordFailed(action, button) {
-    say(discordStatus, 'The request failed. Try again.');
-    showError('The request failed. Try again.', action, button);
+function discordFailed(statusId, action, button, text = 'Not saved. Try again.') {
+    showError('The request failed. Try again.', action, button);  // first: tell() scrolls its line clear of the bar
+    tell(statusId, text, true);
 }
 // A switch changed while a request ran waits here; it is saved when that request ends.
 const queuedBoxes = new Set();
@@ -2038,11 +2292,11 @@ async function saveEvent(box) {
     // Post until the box and the saved state agree, so the box never shows an unsaved state.
     while (box.checked !== !!current.discord.events[name]) {
         const want = box.checked;
-        const result = await discordPost('/api/settings/discord', { events: { [name]: want } });
+        const result = await discordPost('/api/settings/discord', { events: { [name]: want } }, 'discord-events-status');
         if (!result) { queuedBoxes.add(box); return; }  // another request started first
-        if (result.status === 200) { current.discord.events[name] = want; say(discordStatus, 'Saved'); continue; }
+        if (result.status === 200) { current.discord.events[name] = want; tellSaved('discord-events-status'); continue; }
         box.checked = !!current.discord.events[name];
-        discordFailed(result.action, box);
+        discordFailed('discord-events-status', result.action, box);
         return;
     }
 }
@@ -2052,7 +2306,7 @@ async function flushQueuedBoxes() {
         await saveEvent(box);
     }
 }
-for (const box of document.querySelectorAll('#discord [data-event]')) {
+for (const box of document.querySelectorAll('#discord-events [data-event]')) {
     box.addEventListener('change', () => {
         if (discordBusy) queuedBoxes.add(box);
         else saveEvent(box);
@@ -2090,35 +2344,37 @@ const without = item => list => list.filter(n => n !== item);
 async function saveList(kind, change, control, focusKey) {
     // Block and Ignore also run on Main and Inventory; their confirmation goes to the notice bar (the caller).
     // Decided before rendering: renderLists() detaches a Remove button, and contains() would then be false.
-    const inSettings = $('settings-groups').contains(control);
-    const status = inSettings ? $(kind + '-status') : null;
+    const inSettings = $('page-settings').contains(control), statusId = kind + '-status';
     const saved = await inTurn(kind, async () => {
-        if (status) status.textContent = '';
+        if (inSettings) say($(statusId), '');
         const before = listOf(kind), items = change(before);
         if (JSON.stringify(items) === JSON.stringify(before)) return true;  // such as a second click on Remove
         if (!await post(LISTS[kind].path, { [LISTS[kind].body]: items }, control, null, listChange(before, items))) return false;
         current.miner[LISTS[kind].key] = items;
         return true;
     });
-    if (!saved) return false;
+    if (!saved) {
+        if (inSettings) tellFailed(statusId, control);
+        return false;
+    }
     renderLists();
     if (kind === 'idle') loadFollowed();  // a channel taken off the ranking is a follow again
     renderCampaigns();
     if (waiting[kind]) return true;  // the last click moves the focus and says Saved
-    const moved = focusKey && inSettings ? focusFk($('settings-groups'), focusKey) : null;
+    const moved = focusKey && inSettings ? focusFk($('page-settings'), focusKey) : null;
     if (moved) { moved.focus(); moved.scrollIntoView({ block: 'nearest' }); }
-    if (status) say(status, 'Saved');
+    if (inSettings) tellSaved(statusId);
     return true;
 }
 
 function blockButton(target) {
     const name = target.channel_name || target.channel;
-    const button = el('button', null, { type: 'button', class: 'secondary', 'aria-label': 'Block channel ' + name, 'data-fk': 'block' });
+    const button = el('button', null, { type: 'button', 'aria-label': 'Block channel ' + name, 'data-fk': 'block' });
     button.append(icon('close'), el('span', 'Block channel'));
     button.addEventListener('click', () => {
         const slug = target.channel.toLowerCase();
         if (listOf('blocked').includes(slug)) { notify(name + ' is already blocked.'); return; }
-        if (!confirm(`Block ${name}? The miner will not watch this channel until you unblock it in Settings.`)) return;
+        if (!confirm(`Block ${name}? The miner will not watch this channel until you unblock it in Settings, Blocked and ignored.`)) return;
         saveList('blocked', withItem(slug), button).then(ok => ok && notify(`Blocked ${name}`));
     });
     return button;
@@ -2128,7 +2384,7 @@ function ignoreButton(r, c, ignored) {
     // The accessible name starts with the visible text (WCAG label in name), so no aria-pressed.
     const verb = ignored ? 'Unignore' : 'Ignore';
     const button = el('button', verb, {
-        type: 'button', class: 'ignore-btn',
+        type: 'button', class: 'bare small',
         'aria-label': `${verb} ${r.name} (${c.name})`, 'data-fk': 'ig' + c.id + '|' + r.id,
     });
     button.addEventListener('click', () => {
@@ -2152,7 +2408,7 @@ function renderLists() {
         fill(kind + '-list', JSON.stringify(items), () => items.map((name, i) => {
             const item = el('li');
             const button = el('button', 'Remove', {
-                type: 'button', class: 'secondary', 'aria-label': 'Remove ' + name, 'data-fk': `rm:${kind}:${name}`,
+                type: 'button', 'aria-label': 'Remove ' + name, 'data-fk': `rm:${kind}:${name}`,
             });
             const neighbour = items[i + 1] ?? items[i - 1];
             button.addEventListener('click', () => saveList(kind, without(name), button, neighbour === undefined ? (kind === 'blocked' ? 'blocked-add' : 'ignored-title') : `rm:${kind}:${neighbour}`));
@@ -2185,15 +2441,15 @@ const liveText = live => live === true ? 'Live' : live === false ? 'Offline' : '
 const pointsText = p => p ? `${p.balance.toLocaleString()} points${p.state === 'earning' ? ', earning' : p.state === 'flat' ? ', flat' : ''}` : '';
 function channelLabel(slug, live, points) {
     const label = el('span', slug, { class: 'gname' });
-    if (liveText(live)) label.append(el('span', liveText(live), { class: 'muted' }));
-    if (points) label.append(el('span', pointsText(points), { class: 'muted' }));
+    const details = [liveText(live), pointsText(points)].filter(Boolean).join(', ');
+    if (details) label.append(el('span', details, { class: 'muted' }));
     return label;
 }
 function idleRow(name, index, items, row) {
     const item = el('li');
     const actions = el('div', null, { class: 'row-actions' });
     const make = (iconName, verb, key, disabled, change, focusKey) => {
-        const button = el('button', null, { type: 'button', class: 'secondary icon-btn', 'aria-label': `${verb} ${name}`, 'data-fk': `${key}:idle:${name}` });
+        const button = el('button', null, { type: 'button', class: 'icon-btn', 'aria-label': `${verb} ${name}`, 'data-fk': `${key}:idle:${name}` });
         button.append(icon(iconName));
         if (disabled) button.setAttribute('aria-disabled', 'true');
         button.addEventListener('click', () => { if (!disabled) saveList('idle', change, button, focusKey); });
@@ -2214,28 +2470,38 @@ function followRow(row, ranked) {
     const item = el('li');
     item.append(channelLabel(row.slug, row.live, row.points));
     if (/^[a-z0-9_-]{1,50}$/.test(slug)) {  // the server refuses other names
-        const button = el('button', 'Rank', { type: 'button', class: 'secondary', 'aria-label': 'Rank ' + row.slug, 'data-fk': 'rank:idle:' + slug });
+        const button = el('button', 'Rank', { type: 'button', 'aria-label': 'Rank ' + row.slug, 'data-fk': 'rank:idle:' + slug });
         button.addEventListener('click', () => {
-            if (ranked.length >= MAX_IDLE) { $('idle-status').textContent = `The list holds at most ${MAX_IDLE} channels.`; return; }
+            if (ranked.length >= MAX_IDLE) return tell('idle-status', `The list holds at most ${MAX_IDLE} channels.`, true);
             saveList('idle', withItem(slug), button, 'rm:idle:' + slug);
         });
         item.append(button);
     }
     return item;
 }
+// Which follows are drawn: all up to ten, else the first ten or the matches of the search text.
+function followedView(rest, text) {
+    if (rest.length <= 10) return { rows: rest, line: '', search: false };
+    const wanted = text.trim().toLowerCase();
+    const found = wanted ? rest.filter(r => r.slug.toLowerCase().includes(wanted)) : rest, rows = found.slice(0, 10);
+    const line = !wanted ? `10 of ${rest.length} shown. Search for the others.`
+        : found.length ? `${rows.length} of ${found.length} matches shown` : 'No other channel you follow has that name.';
+    return { rows, line, search: true };
+}
+$('followed-find').addEventListener('input', () => renderIdle());
 function renderIdle() {
     const ranked = listOf('idle');
     const rows = new Map([...followedRows.ranked, ...followedRows.unranked].map(r => [r.slug.toLowerCase(), r]));
     const rest = followedRows.unranked.filter(r => !ranked.includes(r.slug.toLowerCase()));
     fill('idle-list', JSON.stringify([ranked, ranked.map(n => [rows.get(n)?.live, rows.get(n)?.points])]), () => ranked.map((name, i) => idleRow(name, i, ranked, rows.get(name))));
-    fill('followed-list', JSON.stringify([rest, ranked]), () => rest.map(r => followRow(r, ranked)));
+    const findRow = $('followed-find-row'), { rows: drawn, line, search: find } = followedView(rest, $('followed-find').value);
+    if (!find && findRow.contains(document.activeElement)) $('followed-title').focus({ preventScroll: true });
+    findRow.hidden = !find;
+    setText($('followed-count'), line);
+    fill('followed-list', JSON.stringify([drawn, ranked]), () => drawn.map(r => followRow(r, ranked)));
     $('idle-empty').hidden = ranked.length > 0;
     $('followed-empty').hidden = rest.length > 0;
-}
-function renderFollowed() {
-    loadFollowed();
-    const { loaded, count } = current.followed;
-    setText($('followed-info'), loaded ? 'Followed channels: ' + count : 'Followed channels: not loaded');
+    setText($('followed-empty'), current.followed.loaded ? 'No other followed channels.' : 'Followed channels are not loaded yet.');
 }
 $('ignored-title').dataset.fk = 'ignored-title';
 $('ignored-title').tabIndex = -1;  // focus lands here when the last ignored reward is removed
@@ -2243,19 +2509,20 @@ function addChannel(kind, limit, dupText) {
     $(kind + '-add').dataset.fk = kind + '-add';
     $(kind + '-form').addEventListener('submit', async event => {
         event.preventDefault();
-        const status = $(kind + '-status'), input = $(kind + '-add');
+        const input = $(kind + '-add'), refuse = text => tell(kind + '-status', text, true);
         // Accept a pasted channel link as well as the bare name.
         const typed = input.value, slug = channelSlug(typed);
-        if (!/^[a-z0-9_-]{1,50}$/.test(slug)) { status.textContent = 'Enter a channel name: letters, digits, - and _ only.'; input.focus(); return; }
-        if (listOf(kind).includes(slug)) { status.textContent = slug + dupText; return; }
-        if (listOf(kind).length >= limit) { status.textContent = `The list holds at most ${limit} channels.`; return; }
+        if (!/^[a-z0-9_-]{1,50}$/.test(slug)) { refuse('Enter a channel name: letters, digits, - and _ only.'); input.focus(); return; }
+        if (listOf(kind).includes(slug)) return refuse(slug + dupText);
+        if (listOf(kind).length >= limit) return refuse(`The list holds at most ${limit} channels.`);
         if (await saveList(kind, withItem(slug), $(kind + '-add-btn'), kind + '-add') && input.value === typed) input.value = '';  // not the next name, typed meanwhile
     });
 }
 addChannel('blocked', 200, ' is already blocked.');
 addChannel('idle', MAX_IDLE, ' is already ranked.');
 
-// Hash routing: #main (also #dashboard), #inventory, #history, #settings, #help. Unknown hashes keep the page.
+// Hash routing: #main (also #dashboard), #inventory, #inventory/<id>, #history, #settings, #settings/<section>, #help,
+// #help/<topic>. An unknown page keeps the open one, an unknown section is the bare page.
 function showPage(name, focus) {
     if (name === page) return;
     if (name !== 'main') closePreview();
@@ -2271,13 +2538,42 @@ function showPage(name, focus) {
     if (focus) { window.scrollTo(0, 0); $('content').focus({ preventScroll: true }); }
 }
 
+// Settings and Help show one section at a time; on a phone the bare address is the menu alone (styles.css).
+let openSection = '';  // such as 'settings/discord'; '' on another page and on a bare address
+const menuScroll = {};  // page -> where its menu was when a section opened
+function showSection(name, section, focus) {
+    const root = $('page-' + name), panels = [...root.querySelectorAll('[data-panel]')];
+    const chosen = panels.find(p => p.dataset.panel === section), left = openSection;
+    if (!left) menuScroll[name] = window.scrollY;
+    openSection = chosen ? `${name}/${section}` : '';
+    root.dataset.section = chosen ? section : '';
+    for (const panel of panels) panel.hidden = panel !== (chosen ?? panels[0]);
+    for (const link of root.querySelectorAll('.sec-menu a')) {
+        if (chosen && link.hash === '#' + openSection) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
+    }
+    document.title = (chosen ? chosen.querySelector('h2').textContent + ' \u00b7 ' : '') + root.dataset.title + ' \u00b7 KickDropFarmer';
+    if (!focus) return;
+    const back = !chosen && left.startsWith(name + '/') && matchMedia('(max-width: 790px)').matches;
+    window.scrollTo(0, back ? menuScroll[name] : 0);
+    (chosen ? chosen.querySelector('h2') : back ? root.querySelector(`.sec-menu a[href="#${left}"]`) : $('content')).focus({ preventScroll: true });
+}
+
+// Not on the page where the password is set.
+function renderBanner() {
+    $('no-password').hidden = dashboardAuth.enabled !== false || openSection === 'settings/password';
+}
+document.addEventListener('kdm-auth', renderBanner);
+
 function route(focus) {
     const hash = location.hash.slice(1), slash = hash.indexOf('/');
     const head = slash < 0 ? hash : hash.slice(0, slash);
-    const name = head === 'dashboard' ? 'main' : head;
+    const name = !head || head === 'dashboard' ? 'main' : head;
     wantedCampaign = '';  // set after showPage, whose scroll to the top would undo the jump
     if (PAGES.includes(name)) showPage(name, focus);
     else if (page === null) showPage('main', false);
+    if (['settings', 'help'].includes(name)) showSection(name, slash < 0 ? '' : hash.slice(slash + 1), focus);
+    else if (PAGES.includes(name)) openSection = '';
+    renderBanner();
     if (name !== 'inventory' || slash < 0) return;
     try { wantedCampaign = decodeURIComponent(hash.slice(slash + 1)); } catch (_) { return; }  // a broken % names none
     focusCampaign();
@@ -2288,24 +2584,23 @@ document.querySelector('.skip').addEventListener('click', event => {
     $('content').focus();
 });
 $('filters').addEventListener('click', event => {
-    const chip = event.target.closest('.chip');
+    const chip = event.target.closest('button');
     if (!chip) return;
     if (chip.id === 'clear-filters') {
-        showAllCampaigns();
-        DEFAULT_STATUSES.forEach(k => statuses.add(k));
-    } else {
-        const set = chip.dataset.status ? statuses : flags, key = chip.dataset.status || chip.dataset.flag;
-        if (!set.delete(key)) set.add(key);
+        clearFilters();
+        return $('filters').querySelector('button').focus();  // Reset hides itself
     }
+    const { group, flag } = chip.dataset, set = group ? chips : flags;
+    if (!set.delete(group || flag)) set.add(group || flag);
     saveInventoryFilters();
-    if (current) renderCampaigns();
+    filterCampaigns();
 });
 // Runs once typing pauses, not for every letter.
 function debounced(run) {
     let timer;
     return () => { clearTimeout(timer); timer = setTimeout(run, 120); };
 }
-const searchCampaigns = debounced(() => { if (current) renderCampaigns(); });
+const searchCampaigns = debounced(filterCampaigns);
 $('campaign-search').addEventListener('input', event => { search = event.target.value; searchCampaigns(); });
 const filterHistory = () => { saveHistoryFilters(); renderHistory(); };
 $('history-game').addEventListener('input', debounced(filterHistory));
@@ -2322,12 +2617,9 @@ $('history-date-btn').addEventListener('click', () => {
 });
 $('history-since').addEventListener('focus', () => foldHistoryDate(true));  // a focused field must not be hidden by a narrower window
 {
-    const inventory = stored('kdm.inventory'), history = stored('kdm.history');
-    if (Array.isArray(inventory.statuses) && Array.isArray(inventory.flags)) {
-        statuses.clear(); flags.clear();
-        inventory.statuses.filter(k => STATUS_KEYS.includes(k)).forEach(k => statuses.add(k));
-        inventory.flags.filter(k => FLAG_KEYS.includes(k)).forEach(k => flags.add(k));
-    }
+    const inventory = stored('kdm.groups'), history = stored('kdm.history');
+    if (Array.isArray(inventory.groups)) GROUPS.filter(k => inventory.groups.includes(k)).forEach(k => chips.add(k));
+    if (Array.isArray(inventory.flags)) FLAG_KEYS.filter(k => inventory.flags.includes(k)).forEach(k => flags.add(k));
     const logPref = stored('kdm.log');
     if (LOG_LEVELS.includes(logPref.level)) logLevel = logPref.level;
     if (typeof history.game === 'string') $('history-game').value = history.game.slice(0, 100);
@@ -2364,7 +2656,7 @@ function receive(state) {
     current = state;
     lastStateAt = Date.now();
     dirtyWhileHidden = true;
-    if (state.login.state !== 'sign_in') loginPanel.update(state.login, state.miner.state !== 'needs_login');  // closes the remote window
+    if (state.login.state !== 'sign_in') loginPanel.update(state.login, state.miner.state !== 'needs_login', hasSession(state));  // closes the remote window
     renderReload();  // its timer would report that no new list came
 }
 
@@ -2373,7 +2665,7 @@ socket.on('state', state => {
     clearTimeout(firstLoad);
     clearError('/api/state');
     clearTimeout(lostTimer);
-    if (lost) { minSettingsRev = 0; retryImages(); }  // a restarted server counts its revisions from the start
+    if (lost) { minSettingsRev = 0; starNotice = null; historyError = false; retryImages(); }  // a restarted server counts its revisions from the start
     setLost('');
     receive(state);
 });

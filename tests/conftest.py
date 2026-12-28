@@ -153,6 +153,8 @@ def web_dir(tmp_path, monkeypatch):
     (web / "login.html").write_text('<form id="web-auth-login"></form>')
     for name in ("auth.js", "auth.css", "styles.css", "favicon.png", "favicon.svg", "app.js"):
         (web / "static" / name).write_text("x")
+    (web / "static/fonts").mkdir()
+    (web / "static/fonts/sofia-sans-semi-condensed-latin.woff2").write_bytes(b"x")
     monkeypatch.setattr(auth_module, "WEB_DIR", web)
     return web
 

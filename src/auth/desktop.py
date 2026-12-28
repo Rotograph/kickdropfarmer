@@ -169,6 +169,16 @@ def prepare_profile(isolation: BrowserIsolation, profile: Path) -> None:
         fd = os.open(profile, NOFOLLOW_DIR)
         try:
             clear_stale_lock(fd)
+            # A folder restored as root holds files Chromium cannot write: it then starts, but
+            # forgets every sign-in when it closes.
+            for _, folders, files, inside in os.fwalk(".", dir_fd=fd):
+                for name in folders + files:
+                    info = os.stat(name, dir_fd=inside, follow_symlinks=False)
+                    # a second hard link could be a file from outside the profile
+                    if info.st_uid != isolation.uid and (name in folders or info.st_nlink == 1):
+                        os.chown(
+                            name, isolation.uid, isolation.gid, dir_fd=inside, follow_symlinks=False
+                        )
         finally:
             os.close(fd)
     except OSError:
@@ -186,6 +196,7 @@ class ContainerDesktop:
         self.root: Path | None = None
         self._cleanup: asyncio.Task[None] | None = None
         self.isolation: BrowserIsolation | None = None
+        self.viewer: asyncio.subprocess.Process | None = None  # x11vnc
 
     async def launch(self, program: str, *args: str, **options: Any) -> asyncio.subprocess.Process:
         process = await asyncio.create_subprocess_exec(
@@ -274,6 +285,7 @@ class ContainerDesktop:
             "-nopw",
             "-quiet",
         )
+        self.viewer = vnc
         async with asyncio.timeout(15):
             while True:
                 if vnc.returncode is not None:
@@ -492,17 +504,17 @@ class ProfileChromium:
 
     async def finish(self) -> None:
         assert self.process is not None
-        output = await self.window_command(
-            "search", "--onlyvisible", "--pid", str(self.process.pid)
-        )
+        # Not --onlyvisible: a minimised window is unmapped, and nothing on this desktop restores it.
+        output = await self.window_command("search", "--pid", str(self.process.pid))
         windows = output.decode("ascii").splitlines()
         if not windows or any(not window.isdecimal() for window in windows):
             raise SessionError("BROWSER_CLOSE")
         for window in windows:
-            # EWMH close asks the WM to perform the ordinary user close, flushing storage.
             owner = await self.window_command("getwindowpid", window)
             if owner.strip() != str(self.process.pid).encode("ascii"):
                 raise SessionError("BROWSER_CLOSE")
+        for window in windows:
+            # EWMH close asks the WM to perform the ordinary user close, flushing storage.
             await self.window_command("windowquit", window)
 
     async def window_command(self, *args: str) -> bytes:
@@ -610,8 +622,20 @@ class LoginFlow:
                     self.change("sign_in")
                     assert browser.process is not None
                     # A non-zero exit means Chromium did not close normally and flush cookies.
-                    if await asyncio.wait_for(browser.process.wait(), 900) != 0:
-                        raise SessionError("BROWSER_START")
+                    # Without x11vnc nobody can reach the window, and the page can only reconnect.
+                    closing = asyncio.ensure_future(browser.process.wait())
+                    waits = [closing]
+                    if desktop.viewer is not None:
+                        waits.append(asyncio.ensure_future(desktop.viewer.wait()))
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED), 900
+                        )
+                        if not closing.done() or closing.result() != 0:
+                            raise SessionError("BROWSER_START")
+                    finally:
+                        for waiting in waits:
+                            waiting.cancel()
                     self.change("verifying")
                 self.browser = self.desktop = None
             # Headless needs no display: the desktop is gone before a second Chromium starts, so
@@ -620,6 +644,7 @@ class LoginFlow:
                 BrowserIsolation.environment(), self.profile, "about:blank", capture=True
             ) as browser:
                 cookies = kick_cookies(await browser.cookies())
+            drop_made_up_date(cookies)
             if not valid_token(session_token(cookies)):
                 raise SessionError("LOGIN_MISSING")
             if attempt == self.attempt and not self._stopped:
@@ -656,10 +681,16 @@ class LoginFlow:
     async def cancel(self) -> None:
         self.attempt += 1
         self._needed = False
-        if self._task is not None:
-            self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)
-        self.change("idle")
+        task = self._task
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            if self._task is task:  # cancelled before its first step: _run never cleaned up
+                self._task = None
+        if self._task is None:  # a window asked for since the old one closed keeps its state
+            self.change("idle")
+        if self._needed:  # asked for again while the old window closed
+            self.request_login()
 
     async def stop(self) -> None:
         self._stopped = True
@@ -741,6 +772,18 @@ def seed_plan(profile: list[dict], seed: list[dict]) -> list[dict]:
     return stale
 
 
+PROFILE_TOKEN_DAYS = 30  # our choice; the daily renewal sets it again
+
+
+def drop_made_up_date(cookies: list[dict]) -> None:
+    """A session cookie that ends at exactly midnight UTC has its date from renew_cookies, so it
+    says nothing about when Kick ends the session."""
+    for cookie in cookies:
+        expires = cookie_expiry(cookie)
+        if cookie.get("name") == "session_token" and expires and round(expires) % 86400 == 0:
+            del cookie["expires"]
+
+
 class Renewed(list):
     """The cookies read back after kick.com loaded. `before`: the profile's cookies right before
     kick.com opened (after the seed), so a caller can tell whether the page set any cookie."""
@@ -764,7 +807,8 @@ async def renew_cookies(
         isolation.environment(), profile, "about:blank", capture=True
     ) as browser:
         cookies = seed_cookies(stored)
-        if session_token(cookies):  # without a session there is nothing to renew from
+        seeded = session_token(cookies)
+        if seeded:  # without a session there is nothing to renew from
             stale = seed_plan(await browser.cookies(), cookies)
             if stale:  # its own call: a deletion and the new token never share a batch
                 await browser.set_cookies(stale)
@@ -783,6 +827,18 @@ async def renew_cookies(
         await asyncio.sleep(settle)  # let the page refresh its cookies
         cookies = Renewed(kick_cookies(await browser.cookies()))
         cookies.before = before
+        for read in (before, cookies):
+            drop_made_up_date(read)
+        # Chromium forgets a cookie without a date when it closes (a pasted token has none), and
+        # the fallback browser would then watch signed out. drop_made_up_date knows this date.
+        undated = [c for c in seed_cookies(cookies) if c["name"] == "session_token"]
+        if seeded and undated and all("expires" not in c for c in undated):
+            midnight = (time.time() // 86400 + PROFILE_TOKEN_DAYS) * 86400
+            kept = [{**c, "expires": midnight} for c in undated]
+            try:
+                await browser.set_cookies(kept)
+            except SessionError as error:
+                log.warning("Could not date the session cookie: %s", type(error).__name__)
     for read in (before, cookies):
         keep_expiry(read, stored)
     if not valid_token(session_token(cookies)):

@@ -107,7 +107,8 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
     thumbnail = ""
     if target is not None:
         thumbnail = (watched.thumbnail if watched else "") or miner.thumbnail
-    claim = miner.claims[0] if miner.claims else None
+    # A Kick import is dated at first sight, not at its claim.
+    claim = next((c for c in miner.claims if c.get("source") != "kick"), None)
     # The same clock for the whole snapshot, once the miner takes it.
     takes_now = "now" in inspect.signature(miner.ranking).parameters
     ranking = miner.ranking(now=now) if takes_now else miner.ranking()
@@ -127,7 +128,8 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
     balance = miner.points.get(channel.slug.lower()) if channel else None
     return {
         "miner": {
-            "state": miner.state,
+            # Between two watches (the stream ended, a renewal) the state is still "watching".
+            "state": "refreshing" if miner.state == "watching" and target is None else miner.state,
             "reason": miner.reason,
             "path": miner.path,
             "last_refresh": _iso(miner.last_refresh),
@@ -274,6 +276,7 @@ def snapshot(miner, login, logs: LogBuffer, now: datetime | None = None) -> dict
         ],
         "discord": miner.discord.status(),
         "session": {
+            "signed_in": miner.sessions.present,
             "expires": _iso(session_expires(miner.sessions.cookies or [])),
             "checked": _iso(miner.session_checked_at),
             "check": miner.session_check,

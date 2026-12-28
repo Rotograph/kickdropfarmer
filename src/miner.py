@@ -6,7 +6,8 @@ import math
 import os
 import time
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Set
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ from urllib.parse import quote
 from src.auth.desktop import renew_cookies
 from src.auth.session import SessionError, SessionStore, session_expires, session_token
 from src.config import Settings, put_link_state, put_override, write_json
-from src.discord import DiscordNotifier, escape, stamp
+from src.discord import LASTING, DiscordNotifier, escape, stamp
 from src.kick.api import ClaimResult
 from src.kick.browser_watch import BrowserWatch
 from src.kick.http import AuthError, KickError
@@ -27,12 +28,15 @@ from src.kick.models import (
     Reward,
     _http_url,
     apply_progress,
+    carry_progress,
+    usable_list,
 )
 from src.kick.viewer import ViewerWatch
 from src.selection import (
     FAILED_COOLDOWN,
     FINISH_GRACE,
     REFUSED,
+    REST_TOGETHER,
     Ranking,
     StallDetector,
     Target,
@@ -46,6 +50,8 @@ from src.selection import (
     ranked,
     reachable_need,
     reward_key,
+    skip_code,
+    stuck_cause,
     to_claim,
     unlisted_skipped,
     wanted_tiers,
@@ -79,6 +85,7 @@ CASE_RETRY = {408, 419, 425}
 CASE_STALL = 2700
 # our choice: longer than CASE_STALL, or two fallback channels would take turns every 45 minutes
 CASE_COOLDOWN = 4 * CASE_STALL
+IDLE_REFUSED = 3600  # our choice: seconds an idle channel Kick refused comes after the others
 DEAD_COOLDOWN = 1800  # our choice: seconds a channel Kick answered 404 for is not looked up
 LOOKUP_TTL = 20  # our choice: seconds one pass, or a burst of settings edits, shares its lookups
 DAILY_CATEGORIES = 3  # our choice: empty categories the daily fallback goes through per pass
@@ -89,15 +96,37 @@ BOUNDARY_FLOOR = 5  # our choice: seconds a wait lasts at least, however near th
 # Our choice, after TwitchDropsMiner: two channels in a row without credit at the same minutes
 # leave the campaign alone for this long.
 UNCREDITED_RETRY = timedelta(hours=6)
+# Our choice: how long a channel goes last in a campaign after a full stall there (seconds),
+# if the campaign earned on another channel since.
+STALLED_LAST = 4 * 3600
 # Our choice: Kick lists closed campaigns for 30 days (docs.kick.com drops FAQ), so a failed
 # claim on an expired one is retried at most this often (seconds).
 EXPIRED_CLAIM_RETRY = 3600
 # Our choice: seconds to the next try of an unlinked or refused claim of an active campaign.
 CLAIM_BACKOFF = (300, 900, 1800, 3600)
+CLAIM_TROUBLE = 3600  # our choice: seconds a claim fails before at_risk says so
+CLAIM_TRIES = 3  # our choice: failed tries it takes, so two around an outage are not enough
 DRAIN = 1.5  # seconds the Discord sender gets at shutdown
 KICK_TROUBLE = 1800  # seconds without a good refresh before kick_trouble; our choice
 # our choice: a can-finish campaign with no usable channel and less slack than this (minutes) is at risk
 AT_RISK_SLACK = 120
+# our choices: seconds a campaign the miner wants earns nothing before at_risk says so, and the
+# shorter wait with less slack than this (minutes)
+STUCK_AFTER, STUCK_SOON, STUCK_SLACK = 24 * 3600, 3600, 360
+# our choice: what the time between two picks counts for at most (seconds; three refreshes), so a
+# pause or an outage is no time without minutes
+STUCK_GAP = 900
+STUCK_TEXT = {
+    "refused": "Kick refused its claim; ignore that reward on Inventory to mine the rest.",
+    "credit": (
+        "The miner watches for it, but Kick counts no minutes. Watch a channel for it yourself on "
+        "kick.com: when Kick counts those minutes, the miner needs a repair."
+    ),
+    "search": (
+        "The miner's search for its channels fails at Kick. Watch a channel for it yourself on "
+        "kick.com; if this lasts, the miner needs a repair."
+    ),
+}
 NO_CHANNEL = (  # skip reasons of a pick; "all live channels are blocked" is the owner's choice
     "no live channel",
     "its channels are live, but not in ",
@@ -111,7 +140,8 @@ def idle_text(reasons: set[str]) -> str:
     blocked = bool(reasons & BLOCKED_REASONS)
     ignored = "all remaining rewards are ignored" in reasons
     retry = f"{FAILED_COOLDOWN // 60} minutes"
-    if "not in your priority list" in reasons:
+    cooling = "live channels on cooldown" in reasons
+    if "not in your priority list" in reasons and not cooling:
         idle = "No campaign of a game on your priority list has a live channel"
     elif reasons == {"all live channels are blocked"}:
         idle = "Every live channel of the enabled campaigns is blocked"
@@ -127,9 +157,102 @@ def idle_text(reasons: set[str]) -> str:
         idle = f"Kick refused the channel search; the miner asks again within {retry}"
     else:
         idle = "No live channel for any enabled campaign"
+        if cooling:
+            idle = f"No live channel is left to try; those that failed a moment ago get another try within {retry}"
         if "Kick refused the channel search" in reasons:
             idle += f"; Kick refused a channel search, retrying within {retry}"
     return idle
+
+
+def untried_text(reasons: set[str]) -> str:
+    """The idle reason when the ranking left out every campaign, so no channel was looked up.
+    `reasons` are `ranked()`'s; what the owner can act on comes first."""
+    codes = {skip_code(r) for r in reasons}
+    unlisted = "not in your priority list"
+    if "link" in codes:
+        text = "No campaign can be mined: an account link is missing"
+    elif "refused" in codes:
+        text = "No campaign can be mined: Kick refused a claim"
+    elif "uncredited" in codes:  # the miner retries these by itself
+        text = idle_text({"no progress credited; retrying later"})
+    elif unlisted not in reasons:  # blocked channels, ignored rewards
+        text = idle_text(reasons)
+    elif reasons == {unlisted}:
+        text = "Every campaign left to mine is of a game not on your priority list"
+    else:
+        text = "Every campaign left to mine is blocked, ignored or not on your priority list"
+    return text
+
+
+def _quiet_kind(c: Campaign, now: datetime, settings: Settings) -> str:
+    """Why the pick did not try this campaign: "ended", "claimed", "off" (the owner's choice,
+    "off_later" before its start), "unreadable", "later", or "open" (a claim waits)."""
+    if c.status == "expired" or (c.ends_at is not None and c.ends_at <= now):
+        return "ended"
+    if c.rewards and all(r.claimed for r in c.rewards):
+        return "claimed"
+    later = c.starts_at is not None and c.starts_at > now
+    listed = {g["id"] for g in settings.game_order}
+    ignored = {n.lower() for n in settings.ignored_rewards}
+    if (
+        c.id in settings.disabled_campaigns
+        or (
+            c.category_id is not None and unlisted_skipped(c.category_id, listed, settings.unlisted)
+        )
+        or (c.channels and {s.lower() for s in c.channels} <= set(settings.blocked_channels))
+        or (c.rewards and all(r.claimed or reward_key(r.name) in ignored for r in c.rewards))
+    ):
+        return "off_later" if later else "off"
+    if (
+        c.status != "active"
+        or c.category_id is None
+        or not c.rewards
+        or any(r.required_units <= 0 and not (r.claimed or r.done) for r in c.rewards)
+    ):
+        return "unreadable"
+    return "later" if later else "open"
+
+
+def no_campaign_text(
+    campaigns: list[Campaign],
+    now: datetime,
+    settings: Settings,
+    *,
+    unreadable: bool = False,  # the last campaign list was not usable
+    final: Set[tuple[str, str]] = frozenset(),
+    refused: Set[str] = frozenset(),
+) -> str:
+    """The idle reason when the pick tried no campaign and has no skip reason either. The order
+    of the branches is the precedence; "earned" comes last, when nothing else is left.
+    `final`: (campaign, reward) claims Kick will never pay, `refused`: campaigns whose claim it
+    refused."""
+    if not campaigns:
+        return "Kick lists no campaigns"
+    kinds = {_quiet_kind(c, now, settings) for c in campaigns}
+    ignored = {n.lower() for n in settings.ignored_rewards}
+    waiting = [
+        c
+        for c, r in to_claim(campaigns, ignored, settings.disabled_campaigns)
+        if (c.id, r.id) not in final
+    ]
+    if unreadable or "unreadable" in kinds:
+        text = "Kick's campaign list cannot be read in full"
+    elif any(c.connect_url for c in waiting):
+        text = "Earned rewards cannot be claimed: an account link is missing"
+    elif any(c.id in refused for c in waiting):
+        text = "Earned rewards cannot be claimed: Kick refused the claim"
+    elif waiting:
+        text = "Earned rewards are waiting for their claim"
+    elif kinds == {"ended"}:
+        text = "Every campaign has ended"
+    elif "off" in kinds or ("off_later" in kinds and "later" not in kinds):
+        which = "open " if "off" in kinds else ""
+        text = f"Every {which}campaign with a reward left is switched off or skipped"
+    elif "later" in kinds:
+        text = "No campaign with a reward left has started yet"
+    else:
+        text = "Everything is earned in the open campaigns"
+    return text
 
 
 def watchable(info: ChannelInfo | None) -> bool:
@@ -144,6 +267,23 @@ def kick_answer(error: KickError) -> str:
     if error.status < 300:
         return f"HTTP {error.status}, not JSON"
     return f"HTTP {error.status}"
+
+
+class PickOver(Exception):
+    """Stop, Pause, Reload or a new choice came during a pick: its answer is not wanted any more."""
+
+
+@dataclass
+class Stuck:
+    """How long a campaign the miner wants has earned nothing, as of its last pick."""
+
+    cause: str = ""  # see stuck_cause
+    at: float = math.inf  # monotonic time of that pick; inf while its clock waits
+    slug: str = ""  # the channel last watched for it
+    seen: dict[str, float] = field(default_factory=dict)  # reward id -> its highest progress
+    total: float = 0  # seconds without minutes
+    same: float = 0  # seconds with this cause
+    fails: bool = False  # the last search for its channels failed
 
 
 class Miner:
@@ -173,8 +313,11 @@ class Miner:
         self.state, self.reason = "refreshing", ""
         self.campaigns: list[Campaign] = []
         self.target: Target | None = None
+        self._idle_logged = ""  # the idle reason of the last log line
         self.idle_channel: ChannelInfo | None = None  # watched while nothing can be mined
         self._idle_token: str | None = None  # the session the idle watch started with
+        self._idle_deaf: float | None = None  # monotonic time since when no frame reached it
+        self._kick_failed_at: float | None = None  # monotonic time of the last failed refresh
         self._watch_token: str | None = None  # the session the campaign watch started with
         self.path = ""
         self.channels: list[LiveChannel] = []  # the target campaign's channels from the last pick
@@ -201,6 +344,10 @@ class Miner:
         self.on_change: Callable[[], None] = lambda: None
         # lowercased slug, or "category:", "list:", "points:", "case:", "dead:" key -> monotonic time
         self.failed: dict[str, float] = {}
+        self._refusals: dict[str, tuple[float, int]] = {}  # pick_target's own, see there
+        # (campaign id, lowercased slug) -> monotonic time of its last full stall and the campaign's
+        # minutes then, until the channel is watched again; see STALLED_LAST
+        self._stalls: dict[tuple[str, str], tuple[float, int]] = {}
         # campaign id -> (minutes seen, first full stall there, end of the hold or None)
         self._uncredited: dict[str, tuple[int, datetime, datetime | None]] = {}
         self._infos: dict[str, ChannelInfo | None] = {}  # see _lookups
@@ -223,6 +370,11 @@ class Miner:
         self._claim_warned: set[tuple[str, str]] = set()
         self._claim_next: dict[tuple[str, str], float] = {}  # no retry before (monotonic)
         self._claim_fails: dict[tuple[str, str], int] = {}  # active: refusals in a row
+        # Claims Kick took, none again before (monotonic): its progress may show them later, and a
+        # second one would read as a missing link. A reload or another claim leaves these alone.
+        self._claim_taken: dict[tuple[str, str], float] = {}
+        # (first failed try (monotonic), failed tries since, last HTTP status) of a claim
+        self._claim_since: dict[tuple[str, str], tuple[float, int, int]] = {}
         self._listed_at: dict[str, float] = {}  # campaign id -> last refresh that had it
         self._claim_final: set[tuple[str, str]] = set()  # (campaign, reward) refused after expiry
         self._reselect = False
@@ -230,11 +382,18 @@ class Miner:
         self._claimed_seen: set[str] | None = None  # claimed reward ids; None until a refresh
         self._link_logged: set[str] = set()  # campaign ids with a "Not mining" line this run
         self._refreshed_at: float | None = None  # monotonic time of the last good refresh
+        self._refused_at: float | None = None  # monotonic time of the last 403 that ended a pass
+        self._list_unusable = False  # the last refresh got an empty or unreadable campaign list
         self._active_since: float | None = None  # monotonic time mining last became active
-        # (campaign id, cause kind) -> reaches whose at_risk was queued (None is a reach)
+        # (campaign id, cause kind) -> reaches whose at_risk was queued (None is a reach); kind
+        # "claim" holds the ids of the rewards a claim message is about, "stuck" the causes
+        # _warn_stuck told, and "link" only says that needs_link went out
         self._at_risk_sent: dict[tuple[str, str], set[str | None]] = {}
+        self._stuck: dict[str, Stuck] = {}  # campaign id -> see _judge_stuck
+        self._search_told = False  # a stuck message named the search, and it still fails
         self._could_finish: set[str] = set()  # campaigns that were on course at the last refresh
         self._cookie_lock = asyncio.Lock()  # accept_cookies callers must not interleave
+        self._check_refused = False  # cookies under check failed since this pass began
         self._wake = asyncio.Event()
         self._polling = False  # the poll loop waits: only then may a lost connection wake it
         self._lost = False  # the viewer connection dropped since the loop last looked
@@ -278,6 +437,8 @@ class Miner:
         self._daily_slug: str | None = None  # the daily fallback channel last logged
         self._daily_no_category = ""  # UTC day "no category" was logged
         self._idle_daily = False  # the last _idle_pick result came from the daily fallback
+        self._daily_refused = False  # Kick refused a request of the last _daily_pick
+        self._daily_gone = False  # it got a 404 for the running daily fallback
 
     def _load_claims(self) -> list[dict]:
         if self.history_path is None or not self.history_path.exists():
@@ -405,7 +566,7 @@ class Miner:
 
     @staticmethod
     def _cooldown(key: str) -> float:
-        kinds = {"case": CASE_COOLDOWN, "dead": DEAD_COOLDOWN}
+        kinds = {"case": CASE_COOLDOWN, "dead": DEAD_COOLDOWN, "idle": IDLE_REFUSED}
         return kinds.get(key.partition(":")[0], FAILED_COOLDOWN) if ":" in key else FAILED_COOLDOWN
 
     def _cooling(self, key: str) -> bool:
@@ -420,10 +581,22 @@ class Miner:
     def _forget_lookups(self) -> None:
         self._infos, self._listings, self._looked_up = {}, {}, self.monotonic()
 
+    def _check_wanted(self) -> None:
+        """Before each lookup of a pick: one without an answer takes most of a minute, and a pick
+        has dozens."""
+        if self._reselect or self._halted():
+            raise PickOver
+
+    async def _search(self, category_id: int) -> list[LiveChannel]:
+        """A category search for a pick."""
+        self._check_wanted()
+        return await self.api.live_in_category(category_id)
+
     async def _channel(self, slug: str) -> ChannelInfo:
         """A lookup for a pick. A channel Kick answers 404 for (deleted, renamed) keeps that
         answer for DEAD_COOLDOWN."""
         key = f"dead:{slug.lower()}"
+        self._check_wanted()
         if self._cooling(key):
             raise KickError(404)
         try:
@@ -456,6 +629,17 @@ class Miner:
                 campaign.name,
                 f"{end.astimezone(UTC):%Y-%m-%d %H:%M}",
             )
+
+    def _stalled(self) -> set[tuple[str, str]]:
+        """The (campaign id, slug) pairs that go last: the campaign earned since the channel's stall,
+        so another channel was credited. While Kick credits nobody a stall proves nothing."""
+        clock = self.monotonic()
+        minutes = {c.id: sum(r.minutes for r in c.rewards) for c in self.campaigns}
+        return {
+            k
+            for k, (at, seen) in self._stalls.items()
+            if clock - at < STALLED_LAST and minutes.get(k[0], 0) > seen
+        }
 
     def _drop_credited(self) -> None:
         """Progress moved: the campaign counts again, hold or not."""
@@ -496,9 +680,20 @@ class Miner:
         ids = self._listed_at.keys()
         for key in [k for k, at in self.failed.items() if clock - at >= self._cooldown(k)]:
             del self.failed[key]
+        # longer than the longest rest (REST_TOGETHER and one cooldown), so the next try still counts
+        kept = 2 * REST_TOGETHER
+        self._refusals = {k: v for k, v in self._refusals.items() if clock - v[0] < kept}
+        self._stalls = {k: v for k, v in self._stalls.items() if clock - v[0] < STALLED_LAST}
         self._uncredited = {cid: v for cid, v in self._uncredited.items() if cid in ids}
+        self._stuck = {cid: v for cid, v in self._stuck.items() if cid in ids}
         self._link_logged &= ids
-        for by_key in (self._claim_next, self._claim_fails, self._at_risk_sent):
+        for by_key in (
+            self._claim_next,
+            self._claim_fails,
+            self._claim_taken,
+            self._claim_since,
+            self._at_risk_sent,
+        ):
             for key in [k for k in by_key if k[0] not in ids]:
                 del by_key[key]
         self._claim_warned = {k for k in self._claim_warned if k[0] in ids}
@@ -535,7 +730,9 @@ class Miner:
     def _clear_blocks(self) -> None:
         """Every wait the miner set itself: a manual reload tries all of it again."""
         self.failed.clear()
+        self._refusals.clear()
         self._uncredited.clear()
+        self._stalls.clear()
         self._claim_next.clear()
         self._claim_fails.clear()
         self._points_fails, self._points_off_until = 0, 0.0
@@ -546,6 +743,8 @@ class Miner:
     def _clear_runtime_state(self) -> None:
         """Forget what belongs to the Kick account: it signed out, or another one may be in."""
         self._clear_blocks()
+        self.discord.withdraw(LASTING - {"claimed"})  # nothing about this account may ping later
+        self.discord.forget("claimed")
         self.campaigns, self.skipped, self.cases = [], {}, []
         self.followed, self.followed_live, self.followed_loaded = set(), {}, False
         self.daily_left = self._daily_until = self._daily_pair = None
@@ -558,8 +757,11 @@ class Miner:
             self.refused,
             self._claim_warned,
             self._claim_final,
+            self._claim_taken,
+            self._claim_since,
             self._link_logged,
             self._at_risk_sent,
+            self._stuck,
             self._could_finish,
             self._cases_answered,
             self._cases_logged,
@@ -580,7 +782,8 @@ class Miner:
             return None
         reward = self._reward()
         if reward is not None and reward.minutes != self._detector.minutes:
-            return 0.0, self._detector.window  # polled progress the detector has not seen yet
+            self._detector.reset(reward.minutes, self.monotonic())  # no poll has seen it yet
+            return 0.0, self._detector.window
         return self.monotonic() - self._detector.since, self._detector.window
 
     def _pause_end(self) -> datetime | None:
@@ -648,15 +851,23 @@ class Miner:
         if until is None and self.settings.mining_enabled and self.sessions.present:
             return False
         await self._stop_watch()
-        self.skipped, self._active_since = {}, None
+        self.skipped, self._active_since, self._idle_deaf = {}, None, None
+        self.discord.rearm("kick_trouble", "403")  # no pass ends now, so none can end the outage
+        # no claim is tried now: the hour starts over at the next failed try; a claim refused for
+        # good gets no more tries, so it keeps its time
+        self._claim_since = {
+            k: (first if k in self._claim_final else math.inf, 0, status)
+            for k, (first, _, status) in self._claim_since.items()
+        }
         if until is not None:
             # Same as stopped: no watch, no claims; the sleep ends when the pause does.
-            await self.login.cancel()
+            # The state first: while the window closes, nothing may take it for needs_login.
             self._set("paused", f"Paused until {until.astimezone(UTC):%H:%M} UTC")
+            await self.login.cancel()
             await self._sleep(max(0.0, (until - self.now()).total_seconds()))
         elif not self.settings.mining_enabled:
-            await self.login.cancel()
             self._set("stopped")
+            await self.login.cancel()
             await self._sleep(None)
         else:
             self._set("needs_login", "Sign in to Kick")
@@ -664,30 +875,46 @@ class Miner:
             await self._sleep(None)
         return True
 
+    def _say_signed_out(self) -> None:
+        """Only the owner can sign in; with mining off there is nothing to say."""
+        if self.settings.mining_enabled and not self.sessions.present:
+            self.discord.notify(
+                "signed_out", "Not signed in to Kick. Sign in on the dashboard.", "session"
+            )
+
     async def _loop(self) -> None:
         self.sessions.load()
         self._seed_session_check()
+        self._say_signed_out()
         while True:
             if await self._hold():
                 continue
             self._check_kick_trouble()
             used = self.sessions.token()  # the token this pass sends, for _handle_auth
+            self._check_refused = False
             try:
                 # A settings change reselects from the cached campaigns while the last refresh
                 # is under RELOAD_EVERY old; the timed refresh and reload() still ask Kick.
                 cached = self._cache_ok and self._fresh()
                 self._cache_ok = False
+                if self.state in ("paused", "stopped") or not cached and self.state != "watching":
+                    self._set("refreshing")
                 if not cached:
-                    if self.state != "watching":
-                        self._set("refreshing")
-                    await self._refresh()
+                    try:
+                        await self._refresh()
+                    except KickError:
+                        # Kick itself is out, not one refused channel of a pick: that one comes
+                        # back every ten minutes and would keep a deaf idle viewer untold
+                        self._kick_failed_at = self.monotonic()
+                        raise
                     if self.sessions.token() != used:
                         continue  # a sign-out or another session: these answers are not its own
                 await self._claim(retry_unlinked=not cached)  # cached: no repeat POST per change
                 self._auth_streak = 0  # claims are the call that kept answering 401
                 if not cached:
                     await self._open_cases()
-                await self._select_and_watch()
+                with contextlib.suppress(PickOver):
+                    await self._select_and_watch()
                 self._pass_done(cached)
                 await self._check_session_due()
             except AuthError:
@@ -698,30 +925,39 @@ class Miner:
 
     def _pass_done(self, cached: bool) -> None:
         """A pass that finished without a KickError. Only it ends a 403 outage: the pick of a good
-        refresh can still be refused."""
-        self.discord.clear("kick_trouble", "403")
+        refresh can still be refused. Not at once: the passes while a refused channel rests go
+        well, and its next try would send the same message again."""
+        if self._refused_at is None or self.monotonic() - self._refused_at >= KICK_TROUBLE:
+            self.discord.clear("kick_trouble", "403")
+        silent_for = getattr(self._watch, "silent_for", None)
+        silent = silent_for() if silent_for is not None else None
+        if silent is not None and silent < KICK_TROUBLE:  # any viewer that hears Kick ends it
+            self.discord.clear("kick_trouble", "viewer")
         # Refresh and claims took the session, and so did the watch's polls when it polled
         # (a wake before the first poll still resets; that only delays a sign-out).
         if not cached:
             self._renewal_failures = 0
 
     def _check_kick_trouble(self) -> None:
-        """kick_trouble once when mining is active and no refresh went through for KICK_TROUBLE.
-        A pause, stop or sign-out restarts the clock, so a resume does not alert at once."""
+        """kick_trouble once when mining is active and no refresh with a usable campaign list
+        went through for KICK_TROUBLE. A pause, stop or sign-out restarts the clock, so a resume
+        does not alert at once."""
         now = self.monotonic()
         if self._active_since is None:
             self._active_since = now
         since = max(self._active_since, self._refreshed_at or 0.0)
         if now - since >= KICK_TROUBLE:
-            self.discord.notify(
-                "kick_trouble",
-                f"No successful Kick refresh for {int((now - since) // 60)} minutes. "
-                "Mining continues to retry.",
-                "kick",
+            minutes = int((now - since) // 60)
+            cause = (
+                f"Kick's campaign list is empty or unreadable: no usable one for {minutes} minutes."
+                if self._list_unusable
+                else f"No successful Kick refresh for {minutes} minutes."
             )
+            self.discord.notify("kick_trouble", f"{cause} Mining continues to retry.", "kick")
 
     async def _kick_backoff(self, error: KickError, used: str | None) -> None:
         if error.status == 403:
+            self._refused_at = self.monotonic()
             # Any call can answer 403, the unauthenticated channel search included.
             reason = (
                 "Kick refused the request (403). The miner retries; if this lasts, "
@@ -769,10 +1005,15 @@ class Miner:
         self._refresh_started = started = self.monotonic()
         token = self.sessions.token()
         links = {c.id: c.connect_url for c in self.campaigns}
+        # cleared before the fetch: a refresh that fails is not the list's fault
+        was_unusable, self._list_unusable = self._list_unusable, False
         campaigns, progress = await self._fetch()
         if self.sessions.token() != token:
             return
         listed = bool(campaigns)
+        self._list_unusable = not usable_list(campaigns)  # before the old list may replace it
+        if self._list_unusable and not was_unusable:
+            log.warning("Kick's campaign list is empty or unreadable")
         # our choice: one or two empty answers after a full list are a glitch, the third is real
         if not campaigns and self.campaigns and self._empty_answers < EMPTY_ANSWERS_KEPT:
             self._empty_answers += 1
@@ -780,6 +1021,7 @@ class Miner:
             campaigns = self.campaigns
         elif campaigns:
             self._empty_answers = 0
+        carry_progress(self.campaigns, campaigns)
         apply_progress(campaigns, progress)
         ignored = self._ignored()
         for campaign in campaigns:
@@ -794,12 +1036,15 @@ class Miner:
         self._drop_credited()
         self._refresh_links(listed=bool(listed))
         self.discord.clear("signed_out", "session")  # Kick answered: the session works
-        self._refreshed_at = self.monotonic()
-        self.discord.clear("kick_trouble", "kick")
+        if not self._list_unusable:
+            self._refreshed_at = self.monotonic()
+            self.discord.clear("kick_trouble", "kick")
         self._warn_expiry()
         self._announce_campaigns()
         self._announce_finish(risk=False)
         self._record_kick_claims()
+        if self.sessions.unsaved and not self._cookie_lock.locked():  # locked: cookies on trial
+            self.sessions.keep(self.sessions.cookies)
         if self._claims_dirty:
             self._save_claims()
         await asyncio.gather(self._refresh_followed(), self._refresh_points())
@@ -813,6 +1058,11 @@ class Miner:
         ignored, states = self._ignored(), self.settings.link_state
         claimable_ids = {c.id for c, _ in to_claim(self.campaigns, ignored)}
         self.refused &= claimable_ids
+        open_ids = {c.id for c in self.campaigns if c.status == "active"}
+        # Kick opened the campaign again: what it refused after the end can be claimed
+        for key in [k for k in self._claim_final if k[0] in open_ids]:
+            self._claim_final.discard(key)
+            self._claim_next.pop(key, None)
         if listed:
             # Drop claim waits for campaigns no longer waiting to claim: if they reappear
             # (un-ignored reward or partial list recovery), re-test the claim immediately so
@@ -867,8 +1117,10 @@ class Miner:
         self._link(dict.fromkeys(self._newly_claimed(), "linked"))
 
     def _announce_campaigns(self) -> None:
+        waiting = {c.id for c, _ in to_claim(self.campaigns, self._ignored())}
         for campaign in self.campaigns:
-            if not campaign.connect_url:
+            # one list without the campaign forgets its link: that is no reason to ask again
+            if not campaign.connect_url and campaign.id not in waiting:
                 self.discord.clear("needs_link", campaign.id)
         ids = {c.id for c in self.campaigns}
         if self._known_ids is not None:
@@ -998,7 +1250,8 @@ class Miner:
         return [
             ("Campaign", escape(campaign.name)),
             ("Game", escape(campaign.category_name)),
-            ("Ends", stamp(campaign.ends_at)),  # not escaped: Discord must render it
+            # not escaped: Discord must render it
+            ("Ends", stamp(campaign.ends_at) if campaign.ends_at else ""),
             ("Watching left", f"{left} min"),
             ("Still reaches", escape(reach) if reach else "none"),
         ]
@@ -1048,13 +1301,27 @@ class Miner:
                 campaign, kind, self._risk_cause(campaign, blocker, watching), risk.reach, fine
             )
         for cid, reason in ranking.skipped.items():
-            if reason == "Kick refused its claim" and by_id[cid].ends_at is not None:
+            sent = self._at_risk_sent
+            if (
+                reason == "Kick refused its claim"
+                and by_id[cid].ends_at is not None
+                # not after the message about a stuck claim of this campaign
+                and ((cid, "claim") not in sent or (cid, "refused") in sent)
+            ):
                 self._at_risk(
                     by_id[cid],
                     "refused",
                     f"{escape(reason)}; ignore that reward on Inventory to mine the rest.",
                     self._reach(by_id[cid]),
                 )
+                # the refused rewards: no other claim message until one of them is solved.
+                # A reload empties _claim_fails; never mark an empty set, nothing would end it.
+                waits = {r.id for _, r in to_claim([by_id[cid]], ignored)}
+                failed: set[str | None] = {
+                    r for c, r in self._claim_fails if c == cid and r in waits
+                } or {r for c, r in self._claim_since if c == cid and r in waits}
+                if failed and (cid, "refused") in sent:
+                    sent.setdefault((cid, "claim"), failed)
         for cid, reason in (passed or {}).items():
             campaign = by_id[cid]
             if (
@@ -1065,6 +1332,144 @@ class Miner:
                 and self._room(campaign) - reachable_need(campaign, now, ignored) < AT_RISK_SLACK
             ):
                 self._at_risk(campaign, "no_channel", f"{escape(reason)}.", self._reach(campaign))
+        if passed is not None and not self._list_unusable:
+            self._judge_stuck(ranking, passed, watching)
+
+    def _judge_stuck(
+        self, ranking: Ranking, passed: Mapping[str, str], watching: str | None
+    ) -> None:
+        """After a pick: at_risk for a campaign that earned nothing for too long by a cause the
+        owner or a repair can change. After any other pick its clock waits: most channels are off
+        the air for a part of each day. One campaign missing from Kick's list keeps it,
+        _prune_state ends that."""
+        clock = self.monotonic()
+        # also the campaigns a link, a refusal or a hold keeps out, where they would come
+        full = self.ranking(stuck=True) if ranking.skipped else ranking
+        place = {c.id: i for i, c in enumerate(full.order)}
+        first = place.get(watching or "", math.inf)
+        self._search_told = self._search_told and any(s.fails for s in self._stuck.values())
+        for campaign in self.campaigns:
+            cid = campaign.id
+            was = self._stuck.pop(cid, None) or Stuck()
+            cause = self._stuck_cause(campaign, passed.get(cid, ""), cid == watching, was.slug)
+            seen = {  # the highest: after an answer without progress no rise
+                r.id: max(r.progress, was.seen.get(r.id, 0)) for r in campaign.rewards
+            }
+            risen = bool(was.seen) and any(p > was.seen.get(rid, 0) for rid, p in seen.items())
+            solved = was.cause in ("link", "refused") and cause != was.cause
+            if risen or solved:
+                self._unsay_stuck(cid)
+            if cid not in place:  # over, or the owner's choice
+                continue
+            if risen:
+                was.total = was.same = 0
+            if not cause or (cid in ranking.skipped and first < place[cid]):  # or not its turn
+                if was.cause:
+                    # what comes back must last its hour again
+                    was.at, was.seen, was.same = math.inf, seen, 0
+                    searched = cid == watching or (cid in passed and cid not in ranking.skipped)
+                    was.fails = was.fails and not searched
+                    self._stuck[cid] = was
+                continue
+            now = self._stuck[cid] = Stuck(cause, clock, was.slug, seen)
+            now.fails = cause == "search"
+            # a solved link or refusal starts over; a search that fails now and then does not
+            if was.cause == cause or {was.cause, cause} == {"search", "credit"}:
+                step = 0 if risen else max(0, min(clock - was.at, STUCK_GAP))
+                now.total = was.total + step
+                now.same = was.same + step if was.cause == cause else 0
+            if self._stuck_too_long(campaign, now):
+                self._warn_stuck(campaign, now)
+
+    def _unsay_stuck(self, cid: str) -> None:
+        """Its message is not true any more: when nobody read it yet, it was never said."""
+        if self.discord.clear("at_risk", f"{cid}:stuck"):
+            said = self._at_risk_sent.pop((cid, "stuck"), ())
+            self._search_told = self._search_told and "search" not in said
+
+    def _judge_refused(self, ranking: Ranking) -> None:
+        """_judge_stuck for a pick that a 403 or 429 ended: it kept the miner from every campaign up
+        to the running watch."""
+        if self._reselect or self._halted() or self._list_unusable:
+            return
+        watched = self.target.campaign.id if self.target else None
+        ahead = [c.id for c in ranking.order]
+        ahead = ahead[: ahead.index(watched)] if watched in ahead else ahead
+        refused = dict.fromkeys(ahead, "Kick refused the channel search")
+        self._judge_stuck(ranking, refused | self.skipped, watched)
+
+    def _stuck_cause(self, campaign: Campaign, reason: str, watched: bool, slug: str) -> str:
+        """stuck_cause with what the pick of this pass knows; `slug`: last watched for it."""
+        listing = self._listings.get(campaign.category_id, ())
+        own = campaign.channels or [c.slug for c in listing]
+        cause = stuck_cause(
+            reason,
+            watched=watched,
+            rests=self._cooling(slug),
+            # a list of which every channel is gone (404) is an answer too
+            answered=any(self._infos.get(s.lower()) for s in own)
+            or (bool(own) and all(self._cooling(f"dead:{s}") for s in own)),
+        )
+        # the owner said not to link that one
+        will_not = self.settings.link_state.get(link_key(campaign)) == "owner_unlinked"
+        return "" if cause in ("link", "refused") and will_not else cause
+
+    def _stuck_too_long(self, campaign: Campaign, stuck: Stuck) -> bool:
+        """Also False while another message about the same campaign says what to do."""
+        now, ignored, sent = self.now(), self._ignored(), self._at_risk_sent
+        slack = self._room(campaign) - reachable_need(campaign, now, ignored)
+        cid, cause, told = campaign.id, stuck.cause, sent.keys()
+        said = sent.get((cid, "stuck"), set())
+        # one sponsor, or one search that fails for every game, is one message
+        shared = (cause == "search" and self._search_told) or (
+            cause == "link"
+            and any(link_key(campaign) in v for (_, kind), v in sent.items() if kind == "stuck")
+        )
+        return (
+            stuck.total >= (STUCK_SOON if slack < STUCK_SLACK else STUCK_AFTER)
+            and stuck.same >= STUCK_SOON  # a watch that has just begun gets its time
+            and can_finish(campaign, now, ignored)
+            and not (shared or cause in said or {cause, *said} >= {"search", "credit"})
+            and (cid, "claim") not in told  # gone once that claim is solved
+            and not ((cid, "refused") in told and cid in self.refused)
+            and not (
+                (cid, "link") in told
+                and campaign.connect_url
+                and self.settings.discord_events.get("needs_link")  # else it may be withdrawn
+            )
+            # the pick's own message about a failing search
+            and not (
+                cause == "search" and self._reach(campaign) in sent.get((cid, "no_channel"), ())
+            )
+        )
+
+    def _warn_stuck(self, campaign: Campaign, stuck: Stuck) -> None:
+        hours = int(stuck.total // 3600)
+        why = STUCK_TEXT.get(stuck.cause) or (
+            f"Your {escape(campaign.organization or 'sponsor')} account is not linked. Link it "
+            "and the miner goes on by itself."
+        )
+        text = (
+            f"{escape(campaign.name)} is at risk: it earned nothing for over "
+            f"{f'{hours} hours' if hours > 1 else 'an hour'}. {why}"
+        )
+        if stuck.cause == "link" and (url := _http_url(campaign.connect_url or campaign.link_url)):
+            text += f"\n{url}"
+        ends, key = campaign.ends_at, f"{campaign.id}:stuck"
+        left = reachable_need(campaign, self.now(), self._ignored())
+        self._unsay_stuck(campaign.id)  # one message at a time: that of an earlier cause goes
+        if self.discord.notify(
+            "at_risk",
+            text,
+            key,
+            fields=self._risk_fields(campaign, left, self._reach(campaign)),
+            plain=f"{text} (it ends {ends:%Y-%m-%d %H:%M} UTC)" if ends else text,
+        ):
+            told = self._at_risk_sent.setdefault((campaign.id, "stuck"), set())
+            told.add(stuck.cause)
+            if stuck.cause == "link":
+                told.add(link_key(campaign))  # Kick's next list may lack this campaign
+            self._search_told = self._search_told or stuck.cause == "search"
 
     def _at_risk(
         self, campaign: Campaign, kind: str, cause: str, reach: str | None, once: bool = False
@@ -1076,7 +1481,7 @@ class Miner:
         if seen in self._at_risk_sent.get(key, ()):
             return
         now = self.now()
-        self.discord.clear("at_risk", campaign.id)
+        self.discord.rearm("at_risk", campaign.id)
         text = f"{escape(campaign.name)} is at risk: {cause}"
         left = reachable_need(campaign, now, self._ignored())
         if self.discord.notify(
@@ -1165,7 +1570,7 @@ class Miner:
                 "Channel points on %s: %d (+%d this watch)", slug, balance, balance - entry["start"]
             )
 
-    async def _open_cases(self) -> None:  # noqa: C901
+    async def _open_cases(self) -> None:  # noqa: C901, PLR0912
         """Open every claimable daily reward or case. Optional: any KickError, AuthError included,
         is logged and ignored, so it never clears the session or starts a backoff."""
         if not self.settings.open_cases:
@@ -1173,12 +1578,20 @@ class Miner:
             self.cases = []
             return
         failed: int | str | None = None
+        # _clear_runtime_state replaces the list: the answer under way is then the old account's
+        token, campaigns = self.sessions.token(), self.campaigns
+
+        def stopped() -> bool:  # the switch went off or the account left while Kick answered
+            return not self.settings.open_cases or self.sessions.token() != token
+
         try:
             challenges = await self.api.challenges()
         except KickError as error:
             challenges, failed = [], error.status
             self._expire_daily()  # the last value stays until its period is over
         else:
+            if stopped():
+                return  # the cases were cleared: do not put them back
             self._read_cases(challenges)
         # Without ends_at the UTC day stands in for the period, so a daily case opens once a day.
         today = f"{self.now():%Y-%m-%d}"
@@ -1189,15 +1602,23 @@ class Miner:
             key = (challenge.id, period)
             if challenge.status != "claimable" or key in self._cases_answered:
                 continue  # an answered case is never sent again, even if Kick still lists it
+            if stopped():
+                break
             try:
                 reward = await self.api.claim_challenge(challenge.id)
             except KickError as error:
                 failed = error.status
-                if error.status == 401 or error.status in REFUSED:
+                if (
+                    error.status == 401
+                    or error.status in REFUSED
+                    or self.campaigns is not campaigns
+                ):
                     break  # Kick refuses us: more requests only make it worse
                 if 400 <= error.status < 500 and error.status not in CASE_RETRY:
                     self._cases_answered.add(key)  # Kick refused this case: asking again won't help
                 continue  # 0 (network), 5xx and CASE_RETRY: the next refresh tries again
+            if self.campaigns is not campaigns:
+                break
             self._cases_answered.add(key)
             if reward is None:  # a 2xx without the success shape: not counted as opened
                 failed = "unknown reply"
@@ -1433,7 +1854,8 @@ class Miner:
         self._record_claim(campaign, reward)
         self.discord.clear("needs_link", campaign.id)
         # Kick has no drop name apart from the reward, so Drop shows the tier.
-        tier = next((n for n, r in enumerate(campaign.rewards, 1) if r.id == reward.id), 0)
+        tiers = sorted(campaign.rewards, key=lambda r: r.required_units)
+        tier = next((n for n, r in enumerate(tiers, 1) if r.id == reward.id), 0)
         ignored = self._ignored()
         complete = not any(
             not r.claimed and reward_key(r.name) not in ignored for r in campaign.rewards
@@ -1454,23 +1876,40 @@ class Miner:
         )
 
     async def _claim(self, retry_unlinked: bool = True) -> None:
+        try:
+            await self._send_claims(retry_unlinked)
+        finally:
+            self._report_stuck_claims()  # the hour can end while no claim is due
+
+    async def _send_claims(self, retry_unlinked: bool) -> None:  # noqa: C901
         claimable = to_claim(self.campaigns, self._ignored(), self.settings.disabled_campaigns)
         blocked: set[str] = set()  # campaigns Kick turned down in this pass
+        token, campaigns = self.sessions.token(), self.campaigns
         for campaign, reward in claimable:
+            if self.sessions.token() != token:
+                return  # signed out, or another account: these rewards are not its own
             key = (campaign.id, reward.id)
             if (
                 campaign.id in blocked
                 or key in self._claim_final
                 or self._claim_next.get(key, 0) > self.monotonic()
+                or self._claim_taken.get(key, 0) > self.monotonic()
             ):
                 continue
             if not retry_unlinked and (campaign.connect_url or key in self._claim_warned):
                 continue  # unlinked or refused: the pass after each refresh retries it
             result = await self.api.claim(campaign, reward)
+            if self.campaigns is not campaigns:  # _clear_runtime_state: the old account's answer
+                return
+            # past the end a refusal is expected; trouble that began before it goes on
+            if not result.ok and (campaign.status == "active" or key in self._claim_since):
+                first, tries, _ = self._claim_since.get(key, (math.inf, 0, 0))
+                self._claim_since[key] = min(first, self.monotonic()), tries + 1, result.status
             if result.ok:
                 reward.claimed = True
                 campaign.connect_url = ""
                 self.refused.discard(campaign.id)
+                self._claim_taken[key] = self.monotonic() + CLAIM_BACKOFF[0]
                 self._claim_next.pop(key, None)
                 self._claim_fails.pop(key, None)
                 if campaign.link_url:
@@ -1484,6 +1923,66 @@ class Miner:
                 return
             elif self._claim_failed(campaign, reward, result):
                 blocked.add(campaign.id)
+
+    def _report_stuck_claims(self) -> None:
+        """at_risk for an earned reward whose claims keep failing: it lapses unless the owner
+        claims it by hand. One claim message per campaign until that reward is solved."""
+        if self._list_unusable:
+            return  # a reward missing from it is not solved
+        ignored, sent = self._ignored(), self._at_risk_sent
+        listed = {c.id: c for c in self.campaigns}
+        waiting = {
+            (c.id, r.id): r
+            for c in self.campaigns
+            for r in c.rewards
+            if not r.claimed and reward_key(r.name) not in ignored
+        }
+        for cid, kind in list(sent):
+            done = kind == "claim" and any((cid, r) not in waiting for r in sent[cid, kind])
+            if done and cid in listed:
+                del sent[cid, kind]
+                sent.pop((cid, "refused"), None)
+                if not to_claim([listed[cid]], ignored):
+                    self.refused.discard(cid)  # as the next refresh would: its reason is gone
+        for key, (first, tries, status) in list(self._claim_since.items()):
+            campaign = listed.get(key[0])
+            if campaign is None:
+                continue  # off the list, maybe for one answer only: _prune_state ends it
+            if key not in waiting or link_reason(campaign, self.settings.link_state):
+                del self._claim_since[key]  # solved, or needs_link says what to do
+            elif (
+                (tries >= CLAIM_TRIES or key in self._claim_final)  # final: no more tries come
+                and self.monotonic() - first >= CLAIM_TROUBLE
+                and campaign.id not in self.settings.disabled_campaigns
+                and (campaign.id, "claim") not in sent
+            ):
+                self._warn_stuck_claim(campaign, waiting[key], status)
+
+    def _warn_stuck_claim(self, campaign: Campaign, reward: Reward, status: int) -> None:
+        if 0 < status < 300:
+            answer = "a reply the miner cannot read"
+        else:
+            answer = kick_answer(KickError(status))
+        text = (
+            f"{escape(campaign.name)} is at risk: the reward {escape(reward.name)} is earned but "
+            f"has not been claimed for over an hour (Kick: {answer}). You can claim it by hand "
+            "on kick.com."
+        )
+        ends = campaign.ends_at
+        self.discord.rearm("at_risk", campaign.id)  # another cause may hold the key
+        if self.discord.notify(
+            "at_risk",
+            text,
+            campaign.id,
+            fields=[
+                ("Campaign", escape(campaign.name)),
+                ("Game", escape(campaign.category_name)),
+                ("Reward", escape(reward.name)),
+                ("Ends", stamp(ends) if ends else ""),
+            ],
+            plain=f"{text} (it ends {ends:%Y-%m-%d %H:%M} UTC)" if ends else text,
+        ):
+            self._at_risk_sent[(campaign.id, "claim")] = {reward.id}
 
     def _warn_claim(self, key: tuple[str, str], reward: Reward, result: ClaimResult) -> None:
         if key not in self._claim_warned:
@@ -1527,7 +2026,8 @@ class Miner:
             )
             if url := _http_url(link):
                 text += f"\n{url}"
-            self.discord.notify("needs_link", text, campaign.id)
+            if self.discord.notify("needs_link", text, campaign.id):
+                self._at_risk_sent[campaign.id, "link"] = {None}
             return True
         plain_4xx = 400 <= result.status < 500 and result.status not in {401, *CASE_RETRY}
         # Kick lists closed campaigns for 30 days: a refusal is not sent again, and it is
@@ -1577,6 +2077,9 @@ class Miner:
             return False
         channel = target.channel if isinstance(target, Target) else target
         if path == "websocket":
+            # a new try, for whatever campaign or idle: only what is earned after it counts
+            slug = channel.slug.lower()
+            self._stalls = {k: v for k, v in self._stalls.items() if k[1] != slug}
             watch = self.viewer_factory(self.api, channel, on_lost=self._watch_lost)
         else:
             watch = self.browser_factory(channel)
@@ -1587,7 +2090,7 @@ class Miner:
             self.idle_channel, self._idle_token = target, self.sessions.token()
             self.on_change()
             return True
-        self.target, self.path = target, path
+        self.target, self.path, self._idle_deaf = target, path, None
         self._watch_token = self.sessions.token()
         self._detector.reset(target.reward.minutes, self.monotonic())
         self.on_change()
@@ -1606,8 +2109,9 @@ class Miner:
             return rows
         return [LiveChannel(info.slug, info.viewers, info.title, True, thumbnail), *rows]
 
-    def ranking(self, now: datetime | None = None) -> Ranking:
-        """The order `_select_and_watch` tries campaigns in, with the same `current` it passes."""
+    def ranking(self, now: datetime | None = None, *, stuck: bool = False) -> Ranking:
+        """The order `_select_and_watch` tries campaigns in, with the same `current` it passes.
+        `stuck`: as if no account link, refused claim or hold kept a campaign out."""
         return ranked(
             self.campaigns,
             set(self.settings.disabled_campaigns),
@@ -1617,11 +2121,11 @@ class Miner:
             self.settings.unlisted,
             self._ignored(),
             order=self.settings.mining_order,
-            links=self._links(),
-            refused=frozenset(self.refused),
+            links=None if stuck else self._links(),
+            refused=frozenset() if stuck else frozenset(self.refused),
             current=self.target.campaign.id if self.target else None,
             blocked=set(self.settings.blocked_channels),
-            held=self._held(),
+            held=None if stuck else self._held(),
         )
 
     def queue(self) -> list[Campaign]:
@@ -1665,45 +2169,51 @@ class Miner:
         now = self.now()
         ranking = self.ranking(now)  # one order for the pick and everything said about it
         infos, listings = self._lookups()
-        target = await pick_target(
-            self.campaigns,
-            set(self.settings.disabled_campaigns),
-            SimpleNamespace(channel=self._channel, live_in_category=self.api.live_in_category),
-            self.failed,
-            now,
-            self.monotonic(),
-            preferred=set(self.settings.preferred_campaigns),
-            skipped=self.skipped,
-            followed=self.followed,
-            offline={  # the watched channel stays whatever its flag: the lookup decides
-                slug
-                for slug, flag in self.followed_live.items()
-                if flag is False
-                and (self.target is None or slug != self.target.channel.slug.lower())
-            },
-            blocked=set(self.settings.blocked_channels),
-            ignored=self._ignored(),
-            overrides=self.settings.channel_overrides,
-            seen=seen,
-            current=self.target,
-            ranking=ranking,
-            infos=infos,
-            listings=listings,
-        )
+        try:
+            target = await pick_target(
+                self.campaigns,
+                set(self.settings.disabled_campaigns),
+                SimpleNamespace(channel=self._channel, live_in_category=self._search),
+                self.failed,
+                now,
+                self.monotonic(),
+                preferred=set(self.settings.preferred_campaigns),
+                skipped=self.skipped,
+                followed=self.followed,
+                offline={  # the watched channel stays whatever its flag: the lookup decides
+                    slug
+                    for slug, flag in self.followed_live.items()
+                    if flag is False
+                    and (self.target is None or slug != self.target.channel.slug.lower())
+                },
+                blocked=set(self.settings.blocked_channels),
+                ignored=self._ignored(),
+                overrides=self.settings.channel_overrides,
+                seen=seen,
+                current=self.target,
+                ranking=ranking,
+                infos=infos,
+                listings=listings,
+                stalled=self._stalled(),
+                refusals=self._refusals,
+            )
+        except KickError as error:
+            if error.status in REFUSED:
+                self._judge_refused(ranking)
+            raise
         if self._reselect or self._halted():
             return  # changed while Kick answered: this pick may already be wrong
         # also when no target was found; self.target is still the old one here
         self._warn_at_risk(ranking, self.skipped, target.campaign.id if target else None)
-        for campaign_id, reason in self.skipped.items():
-            if reason.startswith("link your") and campaign_id not in self._link_logged:
-                self._link_logged.add(campaign_id)
-                name = next((c.name for c in self.campaigns if c.id == campaign_id), campaign_id)
-                log.info("Not mining %s: %s", name, reason)
+        self._log_links()
         if target is None:
             if self.target is not None:
                 await self._stop_watch()  # an idle watch waits for the lookups below
-            await self._watch_idle(idle_text(set(self.skipped.values())))
+                if self._reselect or self._halted():
+                    return  # changed while the watch stopped
+            await self._watch_idle(self._idle_reason(ranking, now))
             return
+        self._idle_logged = ""
         kept = self._same_watch(target)
         if not await self._watch_target(target, ranking, seen, kept=kept):
             return
@@ -1717,6 +2227,35 @@ class Miner:
             self._cache_ok = True  # the refresh is seconds old: pick again from it
             return
         await self._poll_watch()
+
+    def _log_links(self) -> None:
+        for campaign_id, reason in self.skipped.items():
+            if reason.startswith("link your") and campaign_id not in self._link_logged:
+                self._link_logged.add(campaign_id)
+                name = next((c.name for c in self.campaigns if c.id == campaign_id), campaign_id)
+                log.info("Not mining %s: %s", name, reason)
+
+    def _idle_reason(self, ranking: Ranking, now: datetime) -> str:
+        """Why nothing is mined after a pick without a target; logged when it changes."""
+        reasons = set(self.skipped.values())
+        if ranking.order:
+            idle = idle_text(reasons)
+        elif reasons:
+            idle = untried_text(reasons)
+        else:
+            idle = no_campaign_text(
+                self.campaigns,
+                now,
+                self.settings,
+                # a refresh that failed clears the first; the second still tells the list is a kept one
+                unreadable=self._list_unusable or self._empty_answers > 0,
+                final=self._claim_final,
+                refused=self.refused,
+            )
+        if idle != self._idle_logged:
+            self._idle_logged = idle
+            log.info("Idle: %s", idle)
+        return idle
 
     async def _watch_target(
         self,
@@ -1736,6 +2275,8 @@ class Miner:
         elif not await self._start_watch(target, "websocket"):
             return False
         slug = target.channel.slug.lower()
+        if stuck := self._stuck.get(target.campaign.id):
+            stuck.slug = slug
         pick = (self.settings.channel_overrides.get(target.campaign.id) or "").lower()
         followed = slug in {f.lower() for f in self.followed}
         notes = [
@@ -1758,11 +2299,16 @@ class Miner:
         return True
 
     async def _watch_idle(self, idle: str) -> None:
-        channel = await self._idle_pick()
-        if self._reselect or self._halted():
+        daily = self._idle_daily
+        try:
+            channel = await self._idle_pick()
+        finally:
+            if over := self._reselect or self._halted():
+                self._idle_daily = daily  # the old watch runs on as what it was
+        if over:
             return
         if channel is None:
-            self._daily_slug = None
+            self._daily_slug = self._idle_deaf = None
             await self._stop_watch()
             self._set("idle", idle)
             clock = self.monotonic()
@@ -1792,6 +2338,32 @@ class Miner:
         why = f"for {self.daily_case}" if self._idle_daily else "meanwhile"
         self._set("idle", f"{idle}; watching {channel.slug} {why}")
         await self._idle_wait()
+        self._check_idle_viewer()
+
+    def _check_idle_viewer(self) -> None:
+        """kick_trouble once when no frame of Kick reached the idle watch for KICK_TROUBLE. A
+        campaign moves to the browser then, the idle watch has the websocket only."""
+        silent_for = getattr(self._watch, "silent_for", None)
+        if silent_for is None:
+            return
+        now, silent = self.monotonic(), silent_for()
+        if silent is None:  # no frame yet; a new viewer for the next channel starts at None too
+            self._idle_deaf = now if self._idle_deaf is None else self._idle_deaf
+            silent = now - self._idle_deaf
+        else:
+            self._idle_deaf = None
+        if self._kick_failed_at is not None:
+            # after an outage the viewer waits up to 345 s for its next try: its silence counts
+            # from the last failed refresh
+            silent = min(silent, now - self._kick_failed_at)
+        if silent >= KICK_TROUBLE:
+            self.discord.notify(
+                "kick_trouble",
+                "Kick does not answer the viewer connection. While no campaign is mined, the "
+                "daily reward and channel points earn nothing. If this lasts, the miner needs a "
+                "repair.",
+                "viewer",
+            )
 
     def _halted(self) -> bool:
         """Mining stopped, paused or signed out: the watch loops return to _loop."""
@@ -1882,15 +2454,17 @@ class Miner:
             return False
         log.warning("No progress on %s in the browser either, trying another channel", slug)
         self.failed[slug.lower()] = self.monotonic()
-        if not ended:  # a browser that died says nothing about the campaign
+        if not ended:  # a browser that died says nothing about the campaign or the channel
+            minutes = sum(r.minutes for r in target.campaign.rewards)
+            self._stalls[target.campaign.id, slug.lower()] = self.monotonic(), minutes
             self._note_uncredited(target.campaign, reward)
         await self._stop_watch()
         return True
 
-    def _idle_order(self, keep: str | None) -> tuple[list[str], list[str]]:
-        """The ranked idle list, then the follows not on it by name. Blocked channels and follows
-        Kick flags offline are left out (never `keep`, the running idle channel: it needs a
-        fresh lookup)."""
+    def _idle_order(self, keep: str | None) -> tuple[list[str], list[str], list[str]]:
+        """The ranked idle list, the follows not on it by name, and the channels Kick refused
+        lately, the longest ago first. Blocked channels and follows Kick flags offline are left
+        out (never `keep`, the running idle channel: it needs a fresh lookup)."""
         s = self.settings
         listed = set(s.idle_channels)
 
@@ -1906,7 +2480,17 @@ class Miner:
             (f for f in self.followed if f.lower() not in listed and usable(f)),
             key=lambda f: points_key(self.points, f),
         )
-        return [c for c in s.idle_channels if usable(c)], follows
+        ranked = [c for c in s.idle_channels if usable(c)]
+        refused = {
+            c: self.failed[f"idle:{c.lower()}"]
+            for c in [*ranked, *follows]
+            if c.lower() != keep and self._cooling(f"idle:{c.lower()}")
+        }
+        return (
+            [c for c in ranked if c not in refused],
+            [c for c in follows if c not in refused],
+            sorted(refused, key=lambda c: refused[c]),
+        )
 
     def _idle_plan(
         self, order: list[str], ranked: set[str], unranked_slots: int
@@ -1927,7 +2511,7 @@ class Miner:
                 plan.append((items[(start + k) % len(items)], side, (start + k) % len(items)))
         return plan
 
-    async def _idle_pick(self) -> ChannelInfo | None:  # noqa: C901, PLR0911
+    async def _idle_pick(self) -> ChannelInfo | None:  # noqa: C901, PLR0911, PLR0912, PLR0915
         """The first live channel in rank order: idle_channels, then the follows by name. At most
         IDLE_LOOKUPS lookups per pass: the top IDLE_TOP ranked, then a window that moves on across passes
         over the ranked rest (IDLE_RANKED) and over the follows (IDLE_UNRANKED). A running idle
@@ -1935,7 +2519,8 @@ class Miner:
         slot); when it is offline, the rest of the budget goes on as if none ran. Optional: any
         KickError, AuthError included, skips the channel and never ends the session or starts a
         backoff; a 403 or 429 also ends the lookups of this pass and keeps a running idle watch
-        (or a running daily fallback). Nothing live and no refusal: the daily fallback."""
+        (or a running daily fallback). Nothing live and no refusal: the daily fallback, then
+        the channel Kick refused the longest ago."""
         s = self.settings
         self._idle_daily = False
         if not s.idle_watch:
@@ -1949,23 +2534,23 @@ class Miner:
             and current.slug.lower() not in s.blocked_channels
         ):
             keep = current.slug.lower()
-        ranked, unranked = self._idle_order(keep)
+        ranked, unranked, waiting = self._idle_order(keep)
         order, listed = [*ranked, *unranked], set(ranked)
         names = [c.lower() for c in order]
         asked: set[str] = set()
         infos, _ = self._lookups()
 
-        async def walk(plan) -> tuple[ChannelInfo | None, bool]:
+        async def walk(plan, limit: int = IDLE_LOOKUPS) -> tuple[ChannelInfo | None, bool]:
             """The first live channel of the plan, and whether Kick refused a lookup."""
             for slug, side, index in plan:
                 key = slug.lower()
                 if key in asked:
                     continue
                 known = key in infos  # the campaign pick asked already: free
-                if not known and len(asked) >= IDLE_LOOKUPS:
+                if not known and len(asked) >= limit:
                     break
-                # The next pass resumes here: a live or refused channel is asked first again, so
-                # the idle watch does not hop between follows.
+                # The next pass resumes here: a live channel is asked first again, so the idle
+                # watch does not hop between follows.
                 if side:
                     self._idle_cursor[side] = index
                 if not known:
@@ -1975,8 +2560,11 @@ class Miner:
                     except KickError as error:
                         log.debug("Idle channel lookup failed: %s", type(error).__name__)
                         if error.status in REFUSED:  # more lookups only make it worse
+                            # the next pass tries another one: Kick may refuse only this channel
+                            self.failed[f"idle:{key}"] = self.monotonic()
                             return None, True
                         infos[key] = None
+                self.failed.pop(f"idle:{key}", None)  # Kick answered: no longer refused
                 if watchable(info := infos[key]):
                     return info, False
                 if side:
@@ -1989,17 +2577,27 @@ class Miner:
             # offline one frees the whole budget for the plan (deep in the ranking the channels
             # above it would otherwise use all of it).
             info, refused = await walk([(current.slug, None, 0)])
+            if not refused and infos[keep] is None and not self._cooling(f"dead:{keep}"):
+                info = current  # no answer (5xx, network) does not say it went offline
             if info:
                 above = order[: names.index(keep)]
                 better, refused = await walk(self._idle_plan(above, listed, IDLE_UNRANKED - 1))
                 return better or info
         if not refused:
-            info, refused = await walk(self._idle_plan(order, listed, IDLE_UNRANKED))
+            plan = self._idle_plan(order, listed, IDLE_UNRANKED)
+            info, refused = await walk(plan, IDLE_LOOKUPS - bool(waiting))  # one is for `waiting`
             if info:
                 return info
         if not refused:
-            return await self._daily_pick(asked)
+            if info := await self._daily_pick(asked):
+                return info
+            last = [] if self._daily_refused else [(slug, None, 0) for slug in waiting[:1]]
+            info, _ = await walk(last, len(asked) + 1)
+            if info or keep or not self._daily_gone:
+                return info
+            # a 404 on the running daily fallback, but no other channel: its viewer still runs
         if keep:
+            self.failed.pop(f"idle:{keep}", None)  # it runs: a restart may ask for it again
             return current
         if not alive:
             return None
@@ -2026,6 +2624,7 @@ class Miner:
         _idle_pick (`asked`), with DAILY_LOOKUPS kept free for this one: a long list of offline
         follows must not cost the daily reward. Optional like the idle lookups: no KickError
         raises; a 403 or 429 puts the category or channel on FAILED_COOLDOWN and ends the pass."""
+        self._daily_refused = self._daily_gone = False
         self._expire_daily()
         if not self.daily_minutes():
             return None
@@ -2045,10 +2644,12 @@ class Miner:
             asked.add(current.slug.lower())
             try:
                 info = await self._channel(current.slug)
-            except KickError as error:  # the viewer still runs: keep it
+            except KickError as error:
                 log.debug("Daily fallback lookup failed: %s", type(error).__name__)
-                self._idle_daily = True
-                return current
+                if error.status != 404:  # the viewer still runs: keep it
+                    self._idle_daily = True
+                    return current
+                info, self._daily_gone = None, True
             infos[current.slug.lower()] = info
             if watchable(info):
                 self._idle_daily = True
@@ -2081,10 +2682,11 @@ class Miner:
             self._daily_next = categories.index(category)
             if category not in listings:
                 try:
-                    listings[category] = await self.api.live_in_category(category)
+                    listings[category] = await self._search(category)
                 except KickError as error:
                     log.debug("Daily fallback search failed: %s", type(error).__name__)
                     if error.status in REFUSED:
+                        self._daily_refused = True
                         self.failed[f"category:{category}"] = clock
                     else:  # 404, 5xx, network, 401: the next pass tries the next category
                         self._daily_next += 1
@@ -2107,6 +2709,7 @@ class Miner:
                     except KickError as error:
                         log.debug("Daily fallback lookup failed: %s", type(error).__name__)
                         if error.status in REFUSED:
+                            self._daily_refused = True
                             self.failed[key] = clock
                             return None
                         infos[key] = None
@@ -2240,8 +2843,10 @@ class Miner:
             before = self.sessions.token()
         if before is None:
             return  # logged out: no token is the cause, not an expiry
-        if failed is not None and before != failed:
-            return  # a newer session arrived since the failing request; the next pass tries it
+        if failed is not None and (before != failed or self._check_refused):
+            # A newer session arrived since the failing request, or cookies Kick then refused
+            # were in use while it was checked and the 401 may be theirs: the next pass tells.
+            return
         if self._auth_streak > 0 or (
             self._renewed_at is not None
             and self.monotonic() - self._renewed_at < self.refresh_every
@@ -2279,8 +2884,10 @@ class Miner:
         await self._renew_session(before)
 
     async def _renew_session(self, before: str) -> None:
+        renewed = None
         try:
             cookies = await self.renew(seed=self.sessions.cookies)
+            renewed = session_token(cookies)
             async with self._cookie_lock:
                 # A sign-out or a paste during the renewal wins over the profile's cookies.
                 if self.sessions.token() == before:
@@ -2294,7 +2901,7 @@ class Miner:
                 self._renew_failed_at = self.monotonic()
                 await self._kick_backoff(error, before)
             else:
-                await self._renewal_failed(error, before)
+                await self._renewal_failed(error, before, renewed)
 
     async def _wait_for_kick(self, until: float, token: str) -> None:
         """Sleep through clicks on the dashboard: each early retry is one more 401 towards the
@@ -2304,18 +2911,21 @@ class Miner:
             if self._halted() or self.sessions.token() != token:
                 return
 
-    async def _renewal_failed(self, error: Exception, before: str) -> None:
+    async def _renewal_failed(
+        self, error: Exception, before: str, renewed: str | None = None
+    ) -> None:
         # Only the type: the text of a session error may carry cookie data.
         log.warning("Session renewal failed: %s", type(error).__name__)
         if self.sessions.token() != before:
             return  # a session pasted during the renewal starts with a clean record
-        # Kick rejecting the renewed cookies or no login in the profile means no session;
+        # Kick rejecting a new token or no login in the profile means no session. A 401 for the
+        # same token seconds later says no more than the first: Kick may be the one that fails.
         # any other failure (browser start, timeout) may pass, so the session stays until it
         # has failed AUTH_STREAK_MAX times in a row. Own counter: _auth_streak is zeroed
         # after each good claim and a successful renewal must not restart that cap.
         self._renewal_failures += 1
         self._renew_failed_at = self.monotonic()
-        dead = isinstance(error, AuthError) or (
+        dead = (isinstance(error, AuthError) and renewed != before) or (
             isinstance(error, SessionError) and error.code == "LOGIN_MISSING"
         )
         if not dead and self._renewal_failures < AUTH_STREAK_MAX:
@@ -2375,8 +2985,9 @@ class Miner:
         """Renew the profile's session from the stored one; a failure never ends the session."""
         if self.path == "browser":  # the fallback browser holds the profile lock
             return
-        seeded = self.sessions.cookies
-        token = self.sessions.token()
+        async with self._cookie_lock:  # a paste still being checked is no seed: it settles first
+            seeded = self.sessions.cookies
+            token = self.sessions.token()
         if token is None:
             return
         try:
@@ -2387,7 +2998,7 @@ class Miner:
                     if session_token(cookies) != token:
                         await self._accept(cookies, renewed=True)
                     elif not self._same_cookies(self.sessions.cookies or [], cookies):
-                        self.sessions.save(cookies)
+                        self.sessions.keep(cookies)
                     else:  # only the time, for _seed_session_check
                         with contextlib.suppress(OSError):
                             os.utime(self.sessions.path)
@@ -2441,11 +3052,14 @@ class Miner:
 
         return by_key(before) == by_key(read)
 
-    async def accept_cookies(self, cookies: list[dict]) -> None:
+    async def accept_cookies(self, cookies: list[dict], *, in_profile: bool = False) -> None:
+        """`in_profile`: the sign-in window left them in the browser profile."""
         async with self._cookie_lock:
-            await self._accept(cookies)
+            await self._accept(cookies, in_profile=in_profile)
 
-    async def _accept(self, cookies: list[dict], *, renewed: bool = False) -> None:
+    async def _accept(
+        self, cookies: list[dict], *, renewed: bool = False, in_profile: bool = False
+    ) -> None:
         """Let Kick judge the cookies before they replace the stored ones. `renewed`: they come
         from this session's own renewal, so it is the same account."""
         previous = self.sessions.cookies  # a rejected paste must not delete a working session
@@ -2454,13 +3068,18 @@ class Miner:
         try:
             await self.api.progress([])
             if self.sessions.cookies is not cookies:  # a sign-out meanwhile wins
+                self.wake()  # the sign-in window these came from is done: ask for a new one
                 return
-            self.sessions.save(cookies)
+            self.sessions.keep(cookies, replaces=not renewed and self.sessions.token() != before)
         except BaseException:  # cancellation too: unchecked cookies must not stay in use
             if self.sessions.cookies is cookies:
                 self.sessions.stage(previous)
+            self._check_refused = True
             raise
         self._cache_ok = False  # a pasted session ends a Kick backoff even after a settings change
+        self.discord.clear("signed_out", "session")  # no late "signed out" after a sign-in
+        if not renewed:  # a renewal may keep the old expiry: clearing would warn again each time
+            self.discord.clear("signed_out", "expiry")
         changed = self.sessions.token() != before
         if changed:
             self._reselect = True  # a running watch restarts on the new session at once
@@ -2468,11 +3087,13 @@ class Miner:
             self._auth_streak, self._auth_retry_at = 0, 0.0
         if changed and not renewed:
             self._clear_runtime_state()
-        if renewed or getattr(self.login, "state", "") == "verifying":
+        if renewed or in_profile:
             self._mark_session_checked()  # read from the profile a moment ago
-        elif changed:
+        elif changed or self._session_checked is None:
             # Pasted: the profile, which the fallback browser runs on, does not have it yet.
             self._session_checked = None
+            with contextlib.suppress(OSError):  # nor after a restart: see _seed_session_check
+                os.utime(self.sessions.path, (0, 0))
         self.wake()
 
     def set_discord(
@@ -2492,8 +3113,13 @@ class Miner:
             discord_events={**settings.discord_events, **(events or {})},
             discord_mention=settings.discord_mention if mention is None else mention,
         )
+        self.discord.withdraw({e for e, on in settings.discord_events.items() if not on})
+        if not settings.discord_events.get("at_risk"):
+            self._at_risk_sent.clear()  # switched on again, what is still at risk is said again
+            self._search_told = False
         if settings.discord_url != before:
-            self.discord.failing = 0  # a new address starts clean
+            self.discord.reset()
+            self._say_signed_out()
         self.on_change()
 
     def _save_settings(self) -> None:
@@ -2562,6 +3188,8 @@ class Miner:
             else:
                 overrides.pop(campaign_id, None)
         self._change(reselect=True, **values)
+        if channel:
+            self._uncredited.pop(campaign_id, None)  # the owner wants this one tried now
 
     def set_enabled(self, campaign_id: str, enabled: bool) -> None:
         self.update_campaign(campaign_id, enabled=enabled)

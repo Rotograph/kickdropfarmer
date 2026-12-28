@@ -91,4 +91,4 @@ def test_fake_pictures_come_from_the_server_itself(dev, tmp_path):
     local = "http://127.0.0.1:8099/static/favicon.svg"
     assert local in [c.category_image for c in miner.campaigns]
     assert local in [c.get("image") for c in miner.claims]
-    assert "8081" not in repr((miner.campaigns, miner.claims))
+    assert "127.0.0.1:8081" not in repr((miner.campaigns, miner.claims))

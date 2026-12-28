@@ -4,7 +4,9 @@ import logging.handlers
 import os
 import signal
 import sys
+from functools import partial
 
+import h11
 import uvicorn
 
 from src.auth.desktop import LoginFlow
@@ -18,17 +20,40 @@ from src.web.auth import WebAuth
 from src.web.state import LogBuffer
 
 
+def not_a_broken_request(record: logging.LogRecord) -> bool:
+    """uvicorn answers a broken body with a 400 of its own. What it or the app sends after that is
+    refused by h11, a traceback that anyone on the network can cause. Its other refusals, such as
+    a wrong Content-Length, are faults of the app and stay."""
+    error = record.exc_info[1] if record.exc_info else None
+    return not (
+        isinstance(error, h11.LocalProtocolError)
+        and str(error).startswith(("Can't send data when our state is ERROR", "can't handle event"))
+    )
+
+
 async def main() -> None:
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
     logs = LogBuffer()
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-    file_handler = logging.handlers.TimedRotatingFileHandler(
-        LOG_DIR / "miner.log", when="midnight", backupCount=5, encoding="utf-8"
-    )
-    for handler in (logging.StreamHandler(sys.stdout), file_handler, logs):
+    handlers = [logging.StreamHandler(sys.stdout), logs]
+    refused = None
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        handlers.append(
+            logging.handlers.TimedRotatingFileHandler(
+                LOG_DIR / "miner.log", when="midnight", backupCount=5, encoding="utf-8"
+            )
+        )
+    except OSError as error:  # read-only or full: mining does not need the file
+        refused = type(error).__name__
+    for handler in handlers:
         handler.setFormatter(formatter)
+        handler.addFilter(not_a_broken_request)
         logging.getLogger().addHandler(handler)
     logging.getLogger().setLevel(logging.INFO)
+    if refused:
+        logging.error(
+            "Could not open miner.log (%s): this run logs to Docker and the page", refused
+        )
 
     settings_path = DATA_DIR / "settings.json"
     settings = Settings.load(settings_path)
@@ -48,7 +73,9 @@ async def main() -> None:
         os.environ.get("ALLOWED_HOSTS", ""),
     )
     # Without a password nobody can reach the sign-in browser, so it would run for nothing.
-    login = LoginFlow(miner.accept_cookies, can_start=lambda: auth.enabled)
+    login = LoginFlow(
+        partial(miner.accept_cookies, in_profile=True), can_start=lambda: auth.enabled
+    )
     miner.login = login
     shutting_down = asyncio.Event()
     app = create_app(miner, login, auth, logs, shutting_down)
@@ -57,10 +84,12 @@ async def main() -> None:
             app,
             host="0.0.0.0",
             port=int(os.environ.get("PORT", "8080")),
-            # Its records go to the handlers above, from warning up: the info lines hold client
-            # addresses and Socket.IO session ids.
+            http="h11",  # the parser in the image; a test machine may have httptools too
+            # Its records go to the handlers above, from error up. Anyone on the network can cause
+            # a warning per connection ("Invalid HTTP request received."), and the info lines hold
+            # client addresses and Socket.IO session ids.
             log_config=None,
-            log_level="warning",
+            log_level="error",
             access_log=False,
             timeout_graceful_shutdown=5,
         )

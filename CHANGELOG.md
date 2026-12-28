@@ -1,9 +1,70 @@
 # Changelog
 
-## Unreleased
+## 3.0.0
+
+The dashboard is new on every page. Your settings, history and Kick session stay as they are, and there is nothing to change when you update.
 
 ### License
 - New versions use [MITNC-1.0](LICENSE) instead of MIT: MIT terms for everyone except Anthropic, which gets no license. Everyone else must keep that exclusion in copies and derivative works. Versions up to 2.10.0 stay available under MIT, and so do the parts taken from TwitchDropsMiner and Socket.IO.
+
+### Mining
+- When a campaign stops earning on a channel and then earns on another one, the first channel goes to the end of that campaign's list for four hours. Before, the miner could go back to it after every stall.
+- An odd answer from Kick does less harm. A progress reply without rows no longer resets what you already earned, a web page instead of data no longer ends a working watch, and a claim that Kick shows a few minutes late is not sent again.
+- The next reward of a campaign is the one with the fewest minutes left. The miner took the first on Kick's list, and Kick can put a 120-minute reward before a 60-minute one. With 90 minutes to go, such a campaign counted as impossible and you lost the smaller reward.
+- Switching the cases off while the miner is opening them stops it at once. If you sign out or paste another account's token in the middle of a round of claims, the miner no longer claims the old account's rewards with the new token.
+- A campaign or reward that Kick lists twice counts once. Before, a campaign listed twice could make the miner run in circles without a pause.
+- An idle channel that Kick refuses goes behind your others for an hour. Before, one refused channel stopped all idle watching, and the daily reward with it.
+- If Kick opens a campaign again after it ended, the miner tries its refused claims again.
+- When you pick a channel for a campaign that is on hold because Kick counted no minutes, the miner goes there at once. The hold could last 6 hours.
+- When Kick fails to answer for a moment, the miner stays on the idle channel it is watching. It used to leave, and the daily reward waited for the next good answer.
+- Stop and Pause take effect at the next request to Kick, also in the middle of a search for a channel.
+- When Kick refuses a few channels or searches, the miner goes on with your other channels and campaigns. Before, three refusals were enough to stop everything.
+
+### Discord
+- You get a message when the miner wants a campaign but earns nothing on it for 24 hours, or for one hour when time is short. It names the cause (account not linked, claim refused, minutes that Kick does not count, a channel search that fails) and what you can do. One message per campaign and cause.
+- You also get one when claims for a reward keep failing, and when the miner cannot read Kick's campaign list.
+- If Discord is down, the miner keeps the messages that need you and sends them later. It drops them when the problem is over, when you sign out or switch that kind of message off, and at a restart.
+- After you sign in with another Kick account, messages about the old one are dropped and the new one gets its own claim messages.
+- When nothing can be mined and Kick sends nothing for half an hour on the channel the miner is watching, you get a Kick trouble message. Before, the page kept saying "watching" while the daily reward stood still.
+- A 403 that keeps coming back is one message. It was one every ten minutes.
+
+### Dashboard
+- All pages have a new look: one typeface, flat surfaces with thin lines, larger game and reward pictures. Green now means one thing, minutes that count. Dark and light still follow your system.
+- When nothing is mined, Main and the log say why. For example, everything is earned, an account needs a link, or no channel is live.
+- Inventory is one list in five groups: needs you, mining order, not mined, starts later and ended. Open a row for its rewards, channels and switches.
+- Settings has six sections with their own addresses, and its menu shows the current values. When a save fails, the message is next to the control. You can search the followed channels.
+- Help is shorter and split into six topics. Links on the other pages open the topic you need.
+- Channels shows one state per channel in words. Only the watched channel, one on cooldown and one that was not checked have a mark.
+- While Kick is failing, Main shows Kick's error instead of a switch to the browser that is not coming. Resume shows at once, and text you type during a slow save stays.
+- A line under the rewards names the one that will not finish in time. Small buttons are easier to hit on a phone.
+- When the last live channels failed a moment ago, Main says so and when the miner tries them again. It used to say that no channel was live.
+- "Last claim" on Main leaves out rewards you claimed on kick.com yourself. Messages next to Reload and in History go away once they no longer hold.
+- Broken requests to the dashboard's port no longer fill the log. Anyone on your network could do that without a password.
+- Between two watches Main says "Checking campaigns". It said that there was nothing to mine.
+- Pause shows at once, and after a pause the finish time is counted anew.
+- The minutes in History, Stats count each campaign once. Before, a campaign with rewards at 60, 120 and 240 minutes counted as 420.
+- "Next" on Main leaves out campaigns that your settings skip.
+- The Back button works when you open the dashboard without a page in the address.
+- The CSV export of History says which rows are cases.
+- In the queue, the campaign being watched no longer says that it reaches no reward while it is earning.
+
+### Sign-in
+- Changing or removing the dashboard password also ends a login helper code that is still open.
+- You can sign in to the dashboard and out of it while the disk is full. If the miner could not write the file when you signed out, that session is back after a restart.
+- A full disk no longer signs the miner out of Kick. It keeps the session in memory and tries to write it again at every refresh. If it restarts before that worked and the session was a new one, it asks you to sign in.
+- If you sign out of Kick while the miner is still checking a pasted token or a new sign-in, you get a sign-in window again. Before, the page waited for one that never opened.
+- A token you paste now also lasts in the fallback browser, for 30 days. The browser used to forget it when it closed.
+- If Kick refuses the cookies you paste, the session you already have is left alone.
+- A short run of refusals from Kick no longer signs the miner out. It signs out after three failed renewals in a row, so with a dead session that takes about 10 minutes longer.
+- The login helper waits up to five minutes for the dashboard. It gave up after 30 seconds, but the dashboard can need a minute to check your sign-in with Kick, and then the sign-in was lost.
+- If the sign-in window breaks down, the page says so and Retry opens a new one. Before, it kept trying the broken one for 15 minutes.
+- A token you paste while mining is stopped also reaches the fallback browser when the container restarts first.
+- A `session.json` with a token that cannot be used, such as one copied with "..." in it, asks you to sign in. Before, it made the container restart in a loop.
+- If you pause right after signing out of Kick, the sign-in window still comes back when you resume.
+- Finish closes a sign-in window that you minimised. The window used to stay black for 15 minutes.
+- You can restore or copy the `browser/` folder as root. The miner makes its own user the owner again; before, every sign-in in the window failed after that.
+- If the dashboard's address redirects from http to https, the login helper stops before you sign in and asks you to check the address. It used to lose the sign-in afterwards.
+- If the miner cannot write in `logs/`, it runs without a log file and says so in the container log. It used to stop at every start. With a read-only `logs/` folder, the sign-in window and the session renewal still fail.
 
 ## 2.10.0
 

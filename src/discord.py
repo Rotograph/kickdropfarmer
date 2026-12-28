@@ -1,8 +1,9 @@
 import asyncio
 import logging
 import re
+import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import UTC, datetime
 
 from curl_cffi.requests import AsyncSession
@@ -46,13 +47,16 @@ FIELDS_ONLY = {"claimed"}
 # Discord embed limits (docs.discord.com/developers/resources/message)
 MAX_DESCRIPTION, MAX_FIELDS, MAX_NAME, MAX_VALUE, MAX_EMBED = 4096, 25, 256, 1024, 6000
 MAX_CONTENT = 2000  # Discord's message limit
-QUEUE_SIZE = 100  # cap for every event but claimed; room for one refresh of claims plus the rest
+QUEUE_SIZE = 100  # cap for the other events; room for one refresh of claims plus the rest
 # Our caps for an outage of days: without them every claim and every key stays in memory.
-MAX_PENDING = 500  # messages waiting, retries included; only then a claim is refused too
+MAX_PENDING = 500  # claims and sign-out messages waiting, retries included
 MAX_SENT = 2000  # (event, key) pairs remembered as sent
 MAX_DROPPED = 1000  # (event, key) pairs remembered as counted in `dropped`
 MAX_BATCH = 10  # embeds per POST (Discord's limit, docs.discord.com/developers/resources/message)
 MENTION_EVENTS = {"signed_out", "needs_link", "at_risk"}  # the events that need the owner
+LASTING = {"claimed", "kick_trouble"} | MENTION_EVENTS  # kept until Discord takes them
+# sent once, so only the big cap may refuse them; the miner raises the others again
+UNREPEATED = {"claimed", "signed_out"}
 MENTION = re.compile(r"&?[0-9]{17,20}")  # a user id, or & and a role id
 # as Discord copies it: <@id>, <@!id>, <@&id>
 COPIED_MENTION = re.compile(r"<@(!|&)?([0-9]{17,20})>")
@@ -60,6 +64,8 @@ TIMEOUT = 10
 MAX_RETRY_AFTER = 30  # seconds; a longer 429 wait drops the message instead of stalling the queue
 RETRY_DELAY = 60  # seconds before a lost batch is posted again; our choice
 REJECTED = (401, 403, 404)  # the webhook is gone or the token is wrong: stop sending
+UNACCEPTABLE = (400, 413, 422)  # it is about the message: Discord will never take it
+REFUSED_RETRY = 3600  # seconds between tries at a refused webhook; our choice
 _MARKDOWN = re.compile(r"([\\*_~|`>#\[\]()<])")
 # A picture's URL comes from Kick's JSON and is shown under the owner's webhook: only a Kick host,
 # without port, credentials, query or fragment, in printable ASCII (one malformed URL costs the
@@ -168,7 +174,8 @@ def stamp(when: datetime) -> str:
     return f"<t:{unix}:f> (<t:{unix}:R>)"
 
 
-Keys = OrderedDict[tuple[str, str], None]  # (event, key) pairs, the longest unused first
+# (event, key) pairs, the longest unused first; see DiscordNotifier._sent for the value
+Keys = OrderedDict[tuple[str, str], dict | None]
 
 
 def _remember(keys: Keys, key: tuple[str, str], limit: int) -> None:
@@ -180,16 +187,21 @@ def _remember(keys: Keys, key: tuple[str, str], limit: int) -> None:
 
 
 class DiscordNotifier:
-    def __init__(self, settings, session=None, *, sleep=asyncio.sleep):
+    def __init__(self, settings, session=None, *, sleep=asyncio.sleep, monotonic=time.monotonic):
         self.settings, self.session, self.sleep = settings, session, sleep
-        # unbounded, notify() enforces QUEUE_SIZE, and MAX_PENDING for claims
+        self.monotonic = monotonic
+        # unbounded, notify() enforces QUEUE_SIZE, and MAX_PENDING for UNREPEATED
         self.queue: asyncio.Queue[Message] = asyncio.Queue()
         # sent before the queue: lost messages, the one left over (at most one batch and that one)
         self._retry: deque[Message] = deque()
         self.on_change: Callable[[], None] = lambda: None
         self.failing = 0  # HTTP status that made Discord refuse the webhook, 0 when fine
+        self._retry_at = 0.0  # when a refused webhook may be tried again
+        self._wake = asyncio.Event()  # a new URL or a good test: send what waits now
+        self._posting: list[Message] = []  # the batch on its way, for clear()
         self.dropped = 0
         self._dropped_keys: Keys = OrderedDict()  # counted once while pending retry
+        # for LASTING but a claim the value is the queued body, so clear() can withdraw it
         self._sent: Keys = OrderedDict()
 
     def status(self) -> dict:
@@ -202,6 +214,7 @@ class DiscordNotifier:
             "events": dict(self.settings.discord_events),
             "failing": self.failing,
             "dropped": self.dropped,
+            "waiting": sum(m[3] > 0 for m in [*self._retry, *self._posting]),  # tried before
         }
 
     def notify(
@@ -216,10 +229,10 @@ class DiscordNotifier:
         image: str = "",
         plain: str = "",
     ) -> bool:
-        """Queue one message; each (event, key) fires once until clear() is called for it.
+        """Queue one message; each (event, key) fires once until clear() or rearm() is called.
         `plain` is the text sent when Discord rejects the embed (default: `text`).
         Returns whether it was queued."""
-        if not self.settings.discord_url or self.failing:
+        if not self.settings.discord_url or (self._refused_for() > 0 and event not in LASTING):
             return False  # not counted as dropped: the card already says why nothing is sent
         if not self.settings.discord_events.get(event):
             return False
@@ -228,8 +241,8 @@ class DiscordNotifier:
             return False
         if self._full(event):
             # Not remembered as sent, so a later notify can queue it. That only works for events
-            # the miner repeats each refresh (needs_link, wont_finish, signed_out); new_campaign
-            # and claimed fire once, so a dropped one is lost.
+            # the miner repeats each refresh (needs_link, wont_finish, at_risk); new_campaign,
+            # claimed and signed_out fire once, so a dropped one is lost.
             counted = (event, key) in self._dropped_keys
             _remember(self._dropped_keys, (event, key), MAX_DROPPED)
             if not counted:
@@ -246,18 +259,65 @@ class DiscordNotifier:
             thumbnail=thumbnail,
             image=image,
         )
+        if event in LASTING and event != "claimed":  # a claim stays true
+            self._sent[(event, key)] = body
         self.queue.put_nowait((body, plain or text, event, 0))
         self._dropped_keys.pop((event, key), None)
         return True
 
-    def _full(self, event: str) -> bool:
-        waiting = self.queue.qsize()
-        if event == "claimed":
-            return waiting + len(self._retry) >= MAX_PENDING
-        return waiting >= QUEUE_SIZE
+    def _refused_for(self) -> float:
+        """Seconds until a webhook that Discord refused may be tried again."""
+        return self._retry_at - self.monotonic() if self.failing else 0.0
 
-    def clear(self, event: str, key: str = "") -> None:
+    def _full(self, event: str) -> bool:
+        if event not in UNREPEATED:
+            return self.queue.qsize() >= QUEUE_SIZE
+        return sum(m[2] in UNREPEATED for m in self._waiting()) >= MAX_PENDING
+
+    def rearm(self, event: str, key: str = "") -> None:
+        """Let (event, key) fire again; a message that still waits goes out too."""
         self._sent.pop((event, key), None)
+
+    def clear(self, event: str, key: str = "") -> bool:
+        """It is no longer true: like rearm(), and withdraw the message if it still waits.
+        True when one was withdrawn; the one on its way may still arrive."""
+        body = self._sent.pop((event, key), None)
+        if body is None:  # nothing queued, or a claim, which stays true
+            return False
+        waited = len(self._waiting()) + len(self._posting)
+        self._withdraw(lambda item: item[0] is body)
+        return len(self._waiting()) + len(self._posting) < waited
+
+    def withdraw(self, events: Collection[str]) -> None:
+        """These events leave the line, keys too: they may report again."""
+        self._withdraw(lambda item: item[2] in events)
+        for event in events:
+            self.forget(event)
+
+    def forget(self, event: str) -> None:
+        """Every key of `event` may report again; what waits still goes out."""
+        for pair in [p for p in self._sent if p[0] == event]:
+            del self._sent[pair]
+
+    def _withdraw(self, gone: Callable[[Message], bool]) -> None:
+        """Drop what is not delivered yet, the batch on its way included."""
+        self._waiting(gone)
+        self._posting = [m for m in self._posting if not gone(m)]
+
+    def _waiting(self, gone: Callable[[Message], bool] = lambda item: False) -> list[Message]:
+        """Drop the waiting messages `gone` picks; return the others, in order."""
+        # asyncio.Queue only shows what it holds when it is taken out and put back
+        queued = [self.queue.get_nowait() for _ in range(self.queue.qsize())]
+        kept = [item for item in queued if not gone(item)]
+        for item in kept:
+            self.queue.put_nowait(item)
+        self._retry = deque(m for m in self._retry if not gone(m))
+        return [*self._retry, *kept]
+
+    def reset(self) -> None:
+        """A new webhook URL starts clean and gets what waits at once."""
+        self.failing = 0
+        self._wake.set()
 
     async def _post(self, body: dict) -> tuple[int, float]:
         """Return the HTTP status (0 when unreachable) and the retry_after of a 429."""
@@ -278,6 +338,11 @@ class DiscordNotifier:
         return response.status_code, retry
 
     def _mark(self, status: int) -> None:
+        """Only a success or a refusal says something about the webhook."""
+        if status in REJECTED:
+            self._retry_at = self.monotonic() + REFUSED_RETRY
+        elif not 200 <= status < 300:
+            return
         failing = status if status in REJECTED else 0
         if failing != self.failing:
             self.failing = failing
@@ -285,10 +350,13 @@ class DiscordNotifier:
 
     async def _send(self, body: dict) -> int:
         """Post once; a short 429 wait is honoured with one more try."""
+        url = self.settings.discord_url
         status, retry = await self._post(body)
         if status == 429 and retry <= MAX_RETRY_AFTER:
             await self.sleep(retry)
             status, _ = await self._post(body)
+        if url != self.settings.discord_url and not 200 <= status < 300:
+            return 0  # an answer about the old webhook says nothing about the new one
         return status
 
     async def _as_text(self, item: Message, body: dict) -> list[Message]:
@@ -307,13 +375,15 @@ class DiscordNotifier:
             log.warning("Discord webhook failed: HTTP 429")
             return list(batch)
         if 200 <= status < 300:
+            self._mark(status)
             if self.dropped and self.queue.empty():
                 self.dropped = 0  # the backlog is gone; the warning would be stale
                 self._dropped_keys.clear()
                 self.on_change()
             return []
-        if status == 400 and len(batch) > 1:  # one bad embed must not sink the others
-            log.warning("Discord rejected a batch (HTTP 400), sending each message alone")
+        # one bad embed must not sink the others
+        if len(batch) > 1 and 400 <= status < 500 and status not in REJECTED:
+            log.warning("Discord rejected a batch (HTTP %d), sending each message alone", status)
             lost = []
             for item in batch:
                 lost += await self._deliver([item])
@@ -322,12 +392,12 @@ class DiscordNotifier:
             return await self._as_text(batch[0], body)
         self._mark(status)
         log.warning("Discord webhook failed: %s", f"HTTP {status}" if status else "unreachable")
-        if status == 0 or status >= 500:
-            return list(batch)
-        if status not in REJECTED:  # e.g. 422: Discord will never take it
+        if status in UNACCEPTABLE:
             self.dropped += len(batch)
             self.on_change()
-        return []
+            return []
+        # a refusal keeps only what must arrive
+        return [m for m in batch if status not in REJECTED or m[2] in LASTING]
 
     def _pop(self) -> Message | None:
         if self._retry:
@@ -348,29 +418,57 @@ class DiscordNotifier:
             size += used
         return batch
 
+    async def _nap(self, seconds: float) -> None:
+        """Wait `seconds`, less when reset() or a good test message set `_wake`."""
+        waits = {
+            asyncio.ensure_future(self.sleep(seconds)),
+            asyncio.ensure_future(self._wake.wait()),
+        }
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in waits:
+                task.cancel()
+
     async def run(self) -> None:
         while True:
             batch: list[Message] = []
             try:
-                batch = await self._next_batch()
-                if not self.settings.discord_url or self.failing:
-                    continue
+                self._posting = batch = await self._next_batch()
+                self._wake.clear()  # only what happens from here on ends a wait below
+                url = self.settings.discord_url
+                if not url or self.failing:
+                    left = self._refused_for()
+                    if not url or left > 0:
+                        # only what must arrive waits; the rest would be stale by then
+                        self._waiting(lambda item: item[2] not in LASTING)
+                        self._posting = []
+                        self._retry.extendleft(m for m in reversed(batch) if m[2] in LASTING)
+                        await (self._nap(left) if url else self._wake.wait())
+                        continue
+                    self._retry_at = self.monotonic() + REFUSED_RETRY  # one try an hour
                 lost = await self._deliver(batch)
             except Exception as error:  # the sender must outlive one bad delivery
                 log.warning("Discord delivery failed: %s", type(error).__name__)
-                # Limit: a fault in the middle of a 400 split resends messages already delivered
+                # Limit: a fault in the middle of a split resends messages already delivered
                 # (a duplicate beats a loss); upgrade to per-message tracking if duplicates show up live.
                 lost = batch  # kept or dropped like a lost batch, after the usual wait
-            # A claim is sent until it works; anything else gets one more try, then counts as dropped.
-            keep = [(*m[:3], m[3] + 1) for m in lost if m[2] == "claimed" or m[3] == 0]
+            lost = [m for m in lost if any(m[0] is p[0] for p in self._posting)]  # not cleared
+            # A lasting one is sent until it works; anything else gets one more try, then counts
+            # as dropped.
+            keep = [(*m[:3], m[3] + 1) for m in lost if m[2] in LASTING or m[3] == 0]
             if len(keep) < len(lost):
                 self.dropped += len(lost) - len(keep)
                 self.on_change()
-            if keep:
-                self._retry.extendleft(reversed(keep))  # in front, in their own order
-                await self.sleep(RETRY_DELAY)
+            self._posting = []
+            self._retry.extendleft(reversed(keep))  # in front, in their own order
+            if keep or any(m[3] for m in batch):
+                self.on_change()  # `waiting` changed
+            if keep and not self.failing:  # a refused webhook has its own wait above
+                await self._nap(RETRY_DELAY)
 
     async def test(self) -> dict:
+        url = self.settings.discord_url
         status, _ = await self._post(payload("test", "KickDropFarmer test message"))
         if 200 <= status < 300:
             result = "ok"
@@ -380,10 +478,10 @@ class DiscordNotifier:
             result = "error"  # Discord answered, but not with success or a rejection
         else:
             result = "unreachable"
-        if result == "ok":
-            self._mark(0)
-        elif result == "rejected":
+        if url == self.settings.discord_url:  # else it is about a webhook that is gone
             self._mark(status)
+            if result == "ok":
+                self._wake.set()
         return {"result": result, "status": status}
 
     async def close(self) -> None:

@@ -1,52 +1,69 @@
 // Ported from rangermix/TwitchDropsMiner (MIT), web/static/auth.js at c04eabc.
 // Shared dashboard login and settings controls. No credentials enter app state or storage.
 // aria-disabled instead of disabled: a disabled control drops keyboard focus; submit() guards on busy.
-const setBusy = on => document.querySelectorAll('.auth-form button, #web-auth-logout').forEach(button => {
+const setBusy = on => document.querySelectorAll('#web-auth-login button, #web-auth-settings button, #web-auth-logout').forEach(button => {
     if (on) button.setAttribute('aria-disabled', 'true');
     else button.removeAttribute('aria-disabled');
 });
 
+// The sign-in page gets the open section along and brings the browser back to it.
+const endedUrl = () => '/login?ended=1' + location.hash;
+const PASSWORD_SAVED = {
+    enable: 'Password protection is on.',
+    change: 'Password changed. Other sessions are signed out.',
+    disable: 'Password protection is off.'
+};
+
 const dashboardAuth = {
     enabled: null,
     busy: false,
+    leaving: false,  // logging out: the session that ends now is no reason to show on the sign-in page
     translations: {},
 
     async refresh(reconnect = false) {
-        if (this.busy) return;
+        if (this.busy || this.leaving) return;
         const response = await fetch('/api/auth/status', { cache: 'no-store' });
         if (!response.ok) throw new Error('request_failed');
         const data = await response.json();
-        this.enabled = data.enabled;
+        if (this.busy || this.leaving) return;  // started meanwhile: this answer is old
         this.translations = data.translations;
         const loginPage = Boolean(document.getElementById('web-auth-login'));
         if (!data.authenticated && !loginPage) {
-            window.location.replace('/login');
+            window.location.replace(endedUrl());
             return;
         }
         if (data.authenticated && loginPage) {
-            window.location.replace('/');
+            window.location.replace('/' + location.hash);
             return;
         }
+        this.render(data.enabled);
+        if (reconnect && typeof socket !== 'undefined') socket.connect();
+    },
+
+    render(enabled) {
+        // Switched in another tab or on another device: "is on" or "is off" is no longer true. An error stays.
+        const result = document.getElementById('web-auth-result');
+        if (result && result.className !== 'error' && this.enabled !== null && this.enabled !== enabled) result.textContent = '';
+        this.enabled = enabled;
+        const focused = document.activeElement;  // hiding it takes the focus away at once
         document.querySelectorAll('[data-auth-text]').forEach(element => {
             element.textContent = this.translations[element.dataset.authText] || element.textContent;
         });
         const logout = document.getElementById('web-auth-logout');
-        if (logout) logout.hidden = !data.enabled;
+        if (logout) logout.hidden = !enabled;
         const current = document.getElementById('web-auth-current-row');
         if (current) {
-            current.hidden = !data.enabled;
-            document.getElementById('web-auth-current').required = data.enabled;
-            document.getElementById('web-auth-disable').hidden = !data.enabled;
+            current.hidden = !enabled;
+            document.getElementById('web-auth-current').required = enabled;
+            document.getElementById('web-auth-disable').hidden = !enabled;
             document.getElementById('web-auth-save').textContent =
-                this.translations[data.enabled ? 'change' : 'enable'];
+                this.translations[enabled ? 'change' : 'enable'];
             document.getElementById('web-auth-state').textContent =
-                this.translations[data.enabled ? 'enabled' : 'disabled'];
+                this.translations[enabled ? 'enabled' : 'disabled'];
         }
-        const banner = document.getElementById('no-password');
-        if (banner) banner.hidden = data.enabled;
+        if (focused?.closest('[hidden]')) document.getElementById('web-auth-title')?.focus();
         document.querySelectorAll('.auth-form button, #web-auth-logout').forEach(button => { button.disabled = false; });
         document.dispatchEvent(new Event('kdm-auth'));
-        if (reconnect && typeof socket !== 'undefined') socket.connect();
     },
 
     async submit(action) {
@@ -61,6 +78,7 @@ const dashboardAuth = {
                 confirm_password: action === 'disable' ? '' : value('web-auth-confirm')
             };
         this.busy = true;
+        this.leaving = action === 'logout';
         if (result) result.textContent = '';
         setBusy(true);
         try {
@@ -71,14 +89,27 @@ const dashboardAuth = {
             const data = await response.json();
             if (!response.ok || !data.success) throw new Error(data.detail || 'request_failed');
             document.querySelectorAll('.auth-form input[type="password"]').forEach(input => { input.value = ''; });
-            window.location.replace(action === 'logout' ? '/login' : '/');
+            if (action === 'login') return window.location.replace('/' + location.hash);
+            if (action === 'logout') return window.location.replace('/login');
+            this.busy = false;
+            setBusy(false);
+            // The change is saved, also when asking for the new status fails.
+            await this.refresh(true).catch(() => this.render(action !== 'disable'));
+            result.className = 'muted';
+            result.textContent = PASSWORD_SAVED[action];
         } catch (error) {
-            if (result) result.textContent = this.translations[error.message] || this.translations.request_failed || 'Request failed. Try again.';
-            if (error.message === 'authentication_required') window.location.replace('/login');
+            this.leaving = false;
+            if (result) {
+                result.className = 'error';
+                result.textContent = this.translations[error.message] || this.translations.request_failed || 'Request failed. Try again.';
+            }
+            if (error.message === 'authentication_required') window.location.replace(endedUrl());
             if (action === 'login') document.getElementById('web-auth-password')?.focus();
         } finally {
             this.busy = false;
             setBusy(false);
+            // The server ends the live connection with the old session, and refresh() ignored that while busy.
+            if (typeof socket !== 'undefined' && !socket.active) this.refresh(true).catch(() => socket.connect());
         }
     }
 };
@@ -95,14 +126,16 @@ window.fetch = async function(input, options = {}) {
         options = { ...options, headers };
     }
     const response = await dashboardFetch(input, options);
-    if (sameOrigin && response.status === 401 && !url.pathname.startsWith('/api/auth/')) {
-        window.location.replace('/login');
+    if (sameOrigin && response.status === 401 && !url.pathname.startsWith('/api/auth/')
+        && !dashboardAuth.busy && !dashboardAuth.leaving) {  // a password change ends the old session under a running request
+        window.location.replace(endedUrl());
     }
     return response;
 };
 
 document.addEventListener('DOMContentLoaded', () => {
     const login = document.getElementById('web-auth-login');
+    if (login) document.getElementById('login-ended').hidden = !new URLSearchParams(location.search).has('ended');
     if (login) login.addEventListener('submit', event => { event.preventDefault(); dashboardAuth.submit('login'); });
     const settings = document.getElementById('web-auth-settings');
     if (settings) settings.addEventListener('submit', event => {
@@ -114,7 +147,10 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('web-auth-logout')?.addEventListener('click', () => dashboardAuth.submit('logout'));
     const refresh = reconnect => dashboardAuth.refresh(reconnect).catch(() => {
         const result = document.getElementById('web-auth-result');
-        if (result) result.textContent = dashboardAuth.translations.request_failed || 'Request failed. Try again.';
+        if (result) {
+            result.className = 'error';
+            result.textContent = dashboardAuth.translations.request_failed || 'Request failed. Try again.';
+        }
         if (login && !dashboardAuth.busy) {
             login.querySelectorAll('button').forEach(button => { button.disabled = false; });
         }

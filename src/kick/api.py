@@ -1,10 +1,9 @@
-import json
 import logging
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
-from src.kick.http import AuthError, KickError, KickHTTP
+from src.kick.http import AuthError, KickError, KickHTTP, parse_json
 from src.kick.models import (
     Campaign,
     CaseReward,
@@ -47,7 +46,7 @@ class ClaimResult:
     ok: bool
     connect_url: str = ""
     message: str = ""
-    status: int = 0  # HTTP status of a refused claim
+    status: int = 0  # HTTP status of a claim that did not go through, 0: no answer
 
 
 class KickAPI:
@@ -74,7 +73,7 @@ class KickAPI:
             raise
         except KickError as error:
             try:
-                data = json.loads(error.body)
+                data = parse_json(error.body)
             except (ValueError, RecursionError):
                 data = {}
             data = data if isinstance(data, dict) else {}
@@ -85,7 +84,9 @@ class KickAPI:
                 error.status,
             )
         ok = isinstance(reply, dict) and reply.get("message") == "Success"
-        return ClaimResult(ok, message="" if ok else str(reply)[:200])
+        if ok:
+            return ClaimResult(True)
+        return ClaimResult(False, message=str(reply)[:200], status=200)
 
     async def challenges(self) -> list[Challenge]:
         return parse_challenges(

@@ -64,7 +64,7 @@ The dashboard checks the Host header of every request, which protects against DN
 ## First run and sign-in
 
 1. Open `http://<server-ip>:8080`.
-2. Set a dashboard password in Settings. Kick sign-in stays locked until a password exists.
+2. Set a dashboard password in Settings, Dashboard password. Kick sign-in stays locked until a password exists.
 3. Sign in to Kick in one of the three ways below.
 4. The header changes from Signed out to Checking campaigns, and then to Earning once a campaign has a live channel. With no live channel it says Nothing to mine right now and tries again every 5 minutes.
 
@@ -134,24 +134,24 @@ Settings and the session survive, because they live in the mounted folders. [CHA
 | Symptom | Cause and fix |
 |---------|---------------|
 | Dashboard returns HTTP 400 | The Host header is a hostname the dashboard does not accept (see [Time zone and hostname](#time-zone-and-hostname)), or a reverse proxy does not pass the Host on. Use the IP address, add the name to `ALLOWED_HOSTS`, set `PUBLIC_BASE_URL`, or make the proxy pass the Host. |
-| The sign-in window stays black | Paste the `session_token` cookie value into the dashboard (see [Option 2](#option-2-paste-a-session-token)), or write `data/session.json` by hand with one cookie: `{"name": "session_token", "value": "<id>\|<token>", "domain": ".kick.com"}`. The miner checks a pasted token with one request to Kick: `session_token_rejected` means Kick refused it, `session_token_invalid` means the format is wrong. |
+| The sign-in window stays black | Paste the `session_token` cookie value into the dashboard (see [Option 2](#option-2-paste-a-session-token)), or write `data/session.json` by hand as a list with one cookie, `[{"name": "session_token", "value": "<id>\|<token>", "domain": ".kick.com"}]`, and restart. The miner checks a pasted token with one request to Kick: `session_token_rejected` means Kick refused it, `session_token_invalid` means the format is wrong. |
 | You forgot the dashboard password | Run `docker compose exec kickdropfarmer rm /app/data/web_auth.json && docker compose restart`. The dashboard is then open to anyone who can reach it: set a new password in Settings at once. The Kick session stays. |
-| Sign-in is refused with `password_required` | Set the dashboard password in Settings first. |
+| Sign-in is refused with `password_required` | Set the dashboard password in Settings, Dashboard password first. |
 | `BROWSER_ISOLATION` (HTTP `session_browser_isolation`) | `data/` or `logs/` can be read by everyone or is owned by the browser user, or `browser/` is not owned by uid 10001. Run `chmod 700 data logs` and `chown 10001:10001 browser` on the host and restart. |
-| `BROWSER_START` (`session_browser_start`) | Chromium or the virtual screen did not start. Check `logs/miner.log`. |
+| `BROWSER_START` (`session_browser_start`) | Chromium or the virtual screen did not start, or stopped during the sign-in. Press Retry, and check `logs/miner.log`. |
 | `BROWSER_UNAVAILABLE` (`session_browser_unavailable`) | A program is missing (chromium, Xvfb, x11vnc, openbox, xdotool), the app does not run as root, or the `kdm-browser` user does not exist. Rebuild the image. |
 | `BROWSER_OWNER` (`session_browser_owner`) | Chromium's debugging port is not on loopback or does not belong to the miner's Chromium. Try the sign-in again. |
 | `LOGIN_MISSING` (`session_login_missing`) | Finish was clicked before Kick finished signing in. Sign in fully, then try again. |
 | State `needs_login` after it worked | Kick ended the session, or the renewal failed three times in a row. Sign in again. |
-| Idle with "Session renewal failed, retrying at the next refresh" | Kick answered 401 and the in-container Chromium could not renew the cookies (it did not start or timed out). The session is kept; after three failures in a row the miner signs out. Check the log for the error type. |
+| Idle with "Session renewal failed, retrying at the next refresh" | Kick answered 401 and the in-container Chromium could not renew the cookies (it did not start or timed out), or Kick refused the same session again. The session is kept; after three failures in a row the miner signs out. Check the log for the error type. |
 | Login or buttons answer 403 "Request blocked" behind a reverse proxy | The proxy changes the `Origin` header. It must pass the browser's `Origin` on unchanged, and `PUBLIC_BASE_URL` must be the address the browser shows. |
 | Kick returns 429 | Kick is rate limiting. The client retries three times with a growing wait. If it keeps happening, wait: the state shows `Kick unavailable` and the miner tries again later. |
-| Kick returns 403 | Kick refused the request: a Cloudflare block, a changed client token or a revoked session. The miner keeps the session and retries, and the state says `Kick refused the request (403)`. A 403 on the channel search puts that channel or category on a 10-minute cooldown. If it lasts, paste a fresh session token in Settings. |
-| Watching but no progress | After 10 minutes without progress the miner switches to the browser fallback. If that also stalls, the channel is skipped for 10 minutes and another one is chosen. |
+| Kick returns 403 | Kick refused the request: a Cloudflare block, a changed client token or a revoked session. The miner keeps the session and retries, and the state says `Kick refused the request (403)`. A 403 on the channel search puts that channel or category on a 10-minute cooldown. If it lasts, paste a fresh session token in Settings, Kick account, Replace the session. |
+| Watching but no progress | After 10 minutes without progress the miner switches from the viewer connection to a browser window. If that also stalls, the channel is skipped for 10 minutes and another one is chosen. |
 
 ## Limits
 
-- Websocket watch time counts toward the daily reward; the idle watch itself has had little real use.
+- Watch time over the viewer connection counts toward the daily reward; the idle watch itself has had little real use.
 - The case reply fields for a watch-time bonus and a duplicate come from Kick's web JavaScript and have not been seen in a real reply.
 - Only the first page of your followed channels is read.
 - It supports one Kick account, and the dashboard is English only.
@@ -161,6 +161,7 @@ Not confirmed against real Kick:
 
 - Whether the stream preview counts as watch time, or changes how Kick counts the miner's, when the browser it plays in is signed in to Kick.
 - Whether Kick extends a session while it is in use.
+- The daily session check has not run against real Kick.
 - Whether a viewer connection earns channel points, and the shape of the balance reply (`kick.com/api/v2/channels/<channel>/points`).
 - Whether Kick's follow list carries a live flag per channel.
 - That a bare HTTP 400 on a claim means the sponsor account is not linked. The link state is inferred from claim answers, not read from Kick.
@@ -179,7 +180,7 @@ Bug reports and pull requests are welcome. Good places to start are the [open is
 - Inspired by HyperBeats/KickDropsMiner.
 - The ported web and sign-in code comes from [rangermix/TwitchDropsMiner](https://github.com/rangermix/TwitchDropsMiner) (MIT).
 - GrubDrops and kickautodrops served as references for Kick's viewer protocol.
-- The dashboard bundles Socket.IO, and the image serves noVNC (MPL-2.0, from Alpine's package) for the sign-in window.
+- The dashboard bundles Socket.IO and the font Sofia Sans Semi Condensed (SIL Open Font License 1.1), and the image serves noVNC (MPL-2.0, from Alpine's package) for the sign-in window.
 
 The licenses of the ported and bundled code are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
@@ -187,4 +188,4 @@ The licenses of the ported and bundled code are in [THIRD_PARTY_NOTICES.md](THIR
 
 [MITNC-1.0](LICENSE): MIT terms with one exclusion, Anthropic gets no license. The exclusion must stay in every copy and derivative work, and a licensee may not sublicense, transfer, sell or knowingly provide the code to Anthropic. Working on it with your own tools for your own purposes stays allowed (Section 2(c)). It is source-available, not open source by the OSI definition.
 
-Versions up to 2.10.0 were released under MIT and stay available under MIT. The parts taken from rangermix/TwitchDropsMiner (in files with a `Ported from` header) and the bundled Socket.IO client also stay under MIT, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). This project's own changes to those files are under MITNC-1.0.
+Versions up to 2.10.0 were released under MIT and stay available under MIT. The parts taken from rangermix/TwitchDropsMiner (in files with a `Ported from` header) and the bundled Socket.IO client also stay under MIT, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). This project's own changes to those files are under MITNC-1.0. The bundled font stays under the SIL Open Font License 1.1.

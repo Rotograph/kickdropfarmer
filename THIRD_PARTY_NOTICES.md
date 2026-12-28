@@ -48,3 +48,10 @@ SOFTWARE.
 - License: MIT, (c) 2014-2024 Guillermo Rauch
 - Sources (byte-identical): https://cdn.socket.io/4.8.1/socket.io.min.js and `dist/socket.io.min.js` of the npm package socket.io-client 4.8.1
 - SHA-256: `b0e735814f8dcfecd6cdb8a7ce95a297a7e1e5f2727a29e6f5901801d52fa0c5`
+
+## Sofia Sans Semi Condensed
+
+- Variable weight, Latin subset, bundled at `web/static/fonts/sofia-sans-semi-condensed-latin.woff2`
+- License: SIL Open Font License 1.1, (c) 2019 The Sofia Sans Project Authors; text in `web/static/fonts/OFL.txt`
+- URL: https://github.com/lettersoup/Sofia-Sans
+- SHA-256: `f00d908c2a2d0ecfa1f02b1bb1f6b14c68b6d63468876bb0432b731652371d4a`

@@ -26,10 +26,12 @@ from tests.test_session import OWNER_CHECK, cdp_server, methods
 
 TOKEN = [{"name": "session_token", "value": "1%7Ct", "domain": ".kick.com"}]
 FAR_FUTURE = 4_000_000_000.0  # 2096
+DATED = [{**TOKEN[0], "expires": FAR_FUTURE}]
 
 
 class FakeDesktop:
     instances: list["FakeDesktop"] = []
+    viewer = None
 
     def __init__(self):
         self.environment = {"DISPLAY": ":private"}
@@ -159,6 +161,7 @@ def record_ownership(monkeypatch):
     monkeypatch.setattr(
         os, "fchown", lambda fd, uid, gid: owned.append((os.fstat(fd).st_ino, uid, gid))
     )
+    monkeypatch.setattr(os, "chown", lambda path, uid, gid, **_: owned.append((path, uid, gid)))
     monkeypatch.setattr(os, "fchmod", lambda fd, mode: owned.append((os.fstat(fd).st_ino, mode)))
     return owned
 
@@ -1000,7 +1003,7 @@ async def test_renew_with_seed_sets_cookies_before_opening_kick(tmp_path, monkey
     isolation_for_test(monkeypatch)
     monkeypatch.setattr(desktop_module.asyncio, "sleep", AsyncMock())
     calls = []
-    factory = seeded_factory(TOKEN, calls)
+    factory = seeded_factory(DATED, calls)
     seed = [
         {
             "name": "session_token",
@@ -1045,7 +1048,7 @@ async def test_renew_with_seed_keeps_an_encoded_token_encoded(tmp_path, monkeypa
     isolation_for_test(monkeypatch)
     calls = []
     seed = [{"name": "session_token", "value": "12%7Cab", "domain": "kick.com"}]
-    await renew_cookies(tmp_path, seed=seed, browser_factory=seeded_factory(TOKEN, calls), settle=0)
+    await renew_cookies(tmp_path, seed=seed, browser_factory=seeded_factory(DATED, calls), settle=0)
     assert calls[-2][1][0]["value"] == "12%7Cab"
 
 
@@ -1212,7 +1215,8 @@ async def test_renew_replaces_a_profile_token_with_a_higher_id_and_keeps_other_c
 ):
     isolation_for_test(monkeypatch)
     calls = []
-    factory = seeded_factory(PROFILE, calls)
+    dated = [{**PROFILE[0]}, *({**c, "expires": FAR_FUTURE} for c in PROFILE[1:])]
+    factory = seeded_factory(dated, calls)
     seed = [{"name": "session_token", "value": "2|s", "domain": ".kick.com"}]
     await renew_cookies(tmp_path, seed=seed, browser_factory=factory, settle=0)
     # the profile's two kick.com tokens go, the seed's is set; cf_clearance is never touched
@@ -1256,7 +1260,7 @@ async def test_renew_sets_the_token_alone_and_survives_a_refused_batch_of_others
     isolation_for_test(monkeypatch)
     calls = []
     factory = refusing_factory(
-        TOKEN, calls, lambda batch: any(c["name"] != "session_token" for c in batch)
+        DATED, calls, lambda batch: any(c["name"] != "session_token" for c in batch)
     )
     with caplog.at_level("WARNING", logger="src.auth.desktop"):
         got = await renew_cookies(tmp_path, seed=SEED_AND_OTHERS, browser_factory=factory, settle=0)
@@ -1265,6 +1269,42 @@ async def test_renew_sets_the_token_alone_and_survives_a_refused_batch_of_others
     assert batches[-2:] == [["session_token"], ["kick_consent", "xsrf"]]
     assert calls[-1] == ("open", "https://kick.com/")
     assert "SessionError" in caplog.text and "secretvalue" not in caplog.text
+
+
+@pytest.mark.parametrize("refused", [False, True])
+async def test_a_token_without_a_date_outlives_the_browser_in_the_profile(
+    tmp_path, monkeypatch, refused
+):
+    # Headless Chromium drops a cookie without expiry when it closes, so
+    # the fallback browser would open the profile signed out after a pasted token.
+    isolation_for_test(monkeypatch)
+    calls = []
+    page = [*TOKEN, {"name": "xsrf", "value": "v", "domain": ".kick.com"}]
+    factory = refusing_factory(page, calls, lambda batch: refused and "expires" in batch[0])
+    got = await renew_cookies(tmp_path, seed=TOKEN, browser_factory=factory, settle=0)
+    assert [kind for kind, _ in calls] == ["set", "open", "set"]
+    (kept,) = calls[-1][1]
+    assert (kept["name"], kept["value"], kept["domain"]) == ("session_token", "1%7Ct", ".kick.com")
+    assert time.time() + 86400 < kept["expires"] < time.time() + 400 * 86400  # Chromium's limit
+    # the made-up date never becomes "your session expires on", also not through the sign-in window
+    assert session_token(got) == "1|t" and "expires" not in got[0]
+    read = []
+    flow = LoginFlow(
+        lambda cookies: record(read, cookies),
+        desktop_factory=FakeDesktop,
+        browser_factory=fake_browser([kept]),
+    )
+    flow.request_login()
+    await settle(flow, "sign_in")
+    await flow.finish()
+    await settle(flow, "idle")
+    assert [c.get("expires") for c in read[0]] == [None]
+    # nor through a renewal whose seed did not replace the dated cookie, which gets a new date
+    calls.clear()
+    factory = seeded_factory([kept], calls)
+    got = await renew_cookies(tmp_path, seed=TOKEN, browser_factory=factory, settle=0)
+    assert ["expires" in c for c in (*got, *got.before)] == [False, False]
+    assert calls[-1][1][0]["expires"] >= kept["expires"]
 
 
 async def test_renew_fails_when_the_token_itself_is_refused(tmp_path, monkeypatch):
@@ -1474,3 +1514,24 @@ async def test_renew_without_seed_does_not_set_cookies(tmp_path, monkeypatch):
     calls = []
     await renew_cookies(tmp_path, browser_factory=seeded_factory(TOKEN, calls), settle=0)
     assert calls == [("open", "https://kick.com/")]
+
+
+async def test_a_vnc_server_that_died_ends_the_sign_in_nobody_can_reach():
+    class Desktop(FakeDesktop):
+        def __init__(self):
+            super().__init__()
+            self.died = asyncio.Event()
+            self.viewer = SimpleNamespace(wait=self.died.wait)  # x11vnc
+
+    flow = LoginFlow(noop_cookies, desktop_factory=Desktop, browser_factory=fake_browser(TOKEN))
+    flow.request_login()
+    await settle(flow, "sign_in")
+    FakeDesktop.instances[-1].died.set()
+    try:
+        await settle(flow, "error")
+    except TimeoutError:
+        pytest.fail(f"x11vnc is gone and the flow still says {flow.state}: Retry only reconnects")
+    assert flow.error == "BROWSER_START" and FakeDesktop.instances[-1].closed
+    await flow.retry()  # a new desktop
+    await settle(flow, "sign_in")
+    await flow.stop()

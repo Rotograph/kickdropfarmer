@@ -68,6 +68,15 @@ def _open(more: dict | None = None) -> AsyncSession:
     )
 
 
+def parse_json(text: str) -> Any:
+    data = json.loads(text)
+    if "\\ud" in text.lower():
+        # A name cut inside an emoji leaves half a surrogate pair, which no page or file can be
+        # written with: it becomes a "?", and whole pairs come out as they were.
+        data = json.loads(json.dumps(data, ensure_ascii=False).encode(errors="replace"))
+    return data
+
+
 class KickHTTP:
     def __init__(
         self,
@@ -147,7 +156,7 @@ class KickHTTP:
                     raise AuthError(status, text)
                 if 200 <= status < 300:
                     try:
-                        return json.loads(text)
+                        return parse_json(text)
                     except (ValueError, RecursionError):
                         raise KickError(status, text) from None
                 self._note_pause(wait)

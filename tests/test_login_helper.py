@@ -6,6 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from curl_cffi.requests.exceptions import RequestException
+
+from src.kick.api import KickAPI
+from src.kick.http import KickError, KickHTTP
 
 
 spec = importlib.util.spec_from_file_location(
@@ -352,3 +356,29 @@ async def test_run_cleans_up_when_cancelled(fake_run, monkeypatch, capsys):
     with pytest.raises(asyncio.CancelledError):
         await task
     check_cleanup(fake_run, capsys)
+
+
+async def test_the_upload_waits_as_long_as_the_dashboard_waits_for_kick(monkeypatch):
+    waited = 0.0
+
+    async def sleep(seconds):
+        nonlocal waited
+        waited += seconds
+
+    class Silent:
+        async def request(self, *_args, **_kwargs):
+            await sleep(5 + 15)  # the connect and read timeout of KickHTTP
+            raise RequestException("timed out")
+
+    with pytest.raises(KickError):  # what the dashboard answers with 503 kick_unavailable
+        await KickAPI(KickHTTP(lambda: "1|a", session=Silent(), sleep=sleep)).progress([])
+
+    patience = []
+
+    def session(**kwargs):
+        patience.append(kwargs["timeout"].total)
+        return Unreachable(TimeoutError(), **kwargs)
+
+    monkeypatch.setattr(helper.aiohttp, "ClientSession", session)
+    await helper.upload("http://dash:8080", {})
+    assert patience[0] > waited  # else the sign-in is thrown away before the 503 comes

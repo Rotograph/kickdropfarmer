@@ -7,7 +7,7 @@ const LOGIN_TEXT = {
     verifying: 'Checking your sign-in.',
     error: 'The sign-in browser failed.',
     viewer_closed: 'The sign-in window closed. Press Retry to reconnect.',
-    viewer_unavailable: 'The remote window viewer is not available on this server.',
+    viewer_unavailable: 'The sign-in window is not available on this server.',
     action_failed: 'The request failed. Try again.',
     logout_failed: 'Signing out failed. Try again.',
     password_required: 'Set a dashboard password first.',
@@ -27,6 +27,7 @@ class LoginPanel {
         this.drawn = '';  // the status update() drew last
         this.busy = false;
         this.actionError = '';
+        this.done = '';  // what the last action did, until the next one
         this.viewerError = '';
         this.viewer = null;
         this.viewerAttempt = null;
@@ -56,12 +57,13 @@ class LoginPanel {
     passwordMissing() { return dashboardAuth.enabled === false; }
 
     // Called on every state event; everything else that changes the panel calls render() itself.
-    update(status, signedIn) {
-        const key = JSON.stringify([status, signedIn]);
+    update(status, signedIn, hasSession) {
+        const key = JSON.stringify([status, signedIn, hasSession]);
         if (key === this.drawn) return;
         this.drawn = key;
         this.data = status;
-        this.signedIn = signedIn;
+        this.signedIn = signedIn;  // the panel sits in Settings
+        this.hasSession = hasSession;
         this.render();
     }
 
@@ -72,13 +74,12 @@ class LoginPanel {
         if (!live) this.viewerError = '';
         let message = LOGIN_TEXT[state] || '';
         if (state === 'error' && this.data.error) message += ' (' + this.data.error + ')';
-        if (missing || (state === 'idle' && this.signedIn)) message = '';
+        if (missing || (state === 'idle' && this.signedIn)) message = this.done;
         else if (this.viewerError) message = LOGIN_TEXT[this.viewerError];
         // Live regions: write only on change.
         const say = (id, text) => { const node = this.element(id); if (node.textContent !== text) node.textContent = text; };
         say('kick-login-status', message);
         this.element('kick-login-password').hidden = !missing;
-        this.element('kick-login-settings').hidden = this.signedIn;  // signedIn means the panel sits in Settings
         this.element('kick-login-help').hidden = !live || Boolean(this.viewerError);
         say('kick-login-error', LOGIN_TEXT[this.actionError] || '');
         this.element('kick-login-finish').hidden = !live;
@@ -88,7 +89,7 @@ class LoginPanel {
         this.setOff('kick-login-retry', this.busy);
         this.element('kick-vnc').hidden = !live || this.viewerError === 'viewer_unavailable';
         this.setOff('kick-token-submit', this.busy || missing);
-        this.setOff('kick-logout', this.busy || !this.signedIn);
+        this.setOff('kick-logout', this.busy || !this.hasSession);
         this.syncViewer(live);
     }
 
@@ -137,6 +138,7 @@ class LoginPanel {
         if (this.busy) return;
         this.busy = true;
         this.actionError = '';
+        this.done = '';
         this.render();
         try {
             const response = await this.fetcher('/api/session/' + name, { method: 'POST' });
@@ -160,6 +162,7 @@ class LoginPanel {
         input.value = '';
         this.busy = true;
         this.actionError = '';
+        this.done = '';
         this.render();
         try {
             const response = await this.fetcher('/api/session/token', {
@@ -170,12 +173,15 @@ class LoginPanel {
                 const detail = (await response.json().catch(() => ({}))).detail;
                 throw new Error(LOGIN_TEXT[detail] ? detail : 'action_failed');
             }
+            if (this.signedIn) this.done = 'New session saved.';
         } catch (error) {
             this.actionError = LOGIN_TEXT[error.message] ? error.message : 'action_failed';
         } finally {
             this.busy = false;
             this.render();
             if (this.actionError) input.focus();
+            // The answer stands above the form, which can be out of view on a phone.
+            this.element(this.actionError ? 'kick-login-error' : 'kick-login-status').scrollIntoView({ block: 'nearest' });
         }
     }
 

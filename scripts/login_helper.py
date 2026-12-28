@@ -34,6 +34,9 @@ NAMES = (
     "microsoft-edge",
     "microsoft-edge-stable",
 )
+# The dashboard asks Kick up to three times (20 s each, up to 30 s between) before it answers 503,
+# and may first finish another check: giving up sooner throws the sign-in away.
+UPLOAD_WAIT = 300
 UPLOAD_TRIES = 3  # uploads of one sign-in: a new code each, or the same one after a 503
 WINDOWS_PATHS = (
     ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
@@ -134,7 +137,8 @@ async def dashboard_ready(server):
     try:
         async with (
             aiohttp.ClientSession(timeout=timeout) as http,
-            http.get(server + "/api/auth/status") as response,
+            # A redirect (http to https) would turn the POST of the session into a GET.
+            http.get(server + "/api/auth/status", allow_redirects=False) as response,
         ):
             if response.status == 200:
                 return True
@@ -146,7 +150,7 @@ async def dashboard_ready(server):
 
 async def upload(server, body):
     """(status, detail) of the dashboard's answer; None when the dashboard cannot be reached."""
-    timeout = aiohttp.ClientTimeout(total=30)
+    timeout = aiohttp.ClientTimeout(total=UPLOAD_WAIT, connect=10)
     try:
         async with (
             aiohttp.ClientSession(timeout=timeout) as http,

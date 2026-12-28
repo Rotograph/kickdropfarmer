@@ -63,6 +63,14 @@ async def test_claim_needs_link():
     assert result.status == 400
 
 
+async def test_a_refusal_cut_inside_an_emoji_costs_one_character():
+    # The text goes to the log, which the dashboard serves as UTF-8.
+    err = KickError(400, r'{"message":"Sold out \ud83c"}')
+    http = FakeHTTP({"https://web.kick.com/api/v1/drops/claim": err})
+    result = await KickAPI(http).claim(campaign(), campaign().rewards[0])
+    assert result.message == "Sold out ?"
+
+
 async def test_a_claim_is_sent_once():
     # A 5xx can hide a claim that went through; a repeat would answer 400 and read as refused.
     http = FakeHTTP({"https://web.kick.com/api/v1/drops/claim": KickError(503)})

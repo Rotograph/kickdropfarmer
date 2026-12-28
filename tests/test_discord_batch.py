@@ -131,14 +131,15 @@ async def test_other_events_still_capped():
 
 
 def test_notify_says_whether_it_queued():
-    off = notifier(claimed=False)
+    off = notifier(claimed=False, new_campaign=True)
     assert off.notify("claimed", "x", "r1") is False
     assert notifier(url="").notify("claimed", "x", "r1") is False
-    sender = notifier()
+    sender = notifier(new_campaign=True)
     assert sender.notify("claimed", "x", "r1") is True
     assert sender.notify("claimed", "x", "r1") is False  # same key, pending
-    sender.failing = 404
-    assert sender.notify("claimed", "y", "r2") is False
+    sender.failing, sender._retry_at = 404, sender.monotonic() + 9
+    assert sender.notify("new_campaign", "y", "r2") is False
+    assert sender.notify("claimed", "y", "r2") is True  # kept until the webhook works
 
 
 async def test_batches_hold_at_most_10_embeds():
@@ -218,12 +219,12 @@ async def test_a_failed_first_batch_keeps_the_order():
 
 async def test_another_event_is_retried_once_then_dropped_and_counted():
     changes = []
-    sender = notifier(500, 500, 204)
+    sender = notifier(500, 500, 204, new_campaign=True)
     sender.on_change = lambda: changes.append(sender.dropped)
-    sender.notify("needs_link", "link", "c1")
+    sender.notify("new_campaign", "lost", "b1")
     await drain(sender, 2)
     await asyncio.sleep(0.05)
-    assert len(sender.session.posts) == 2 and sender.dropped == 1 and changes == [1]
+    assert len(sender.session.posts) == 2 and sender.dropped == 1 and changes[-1] == 1
     assert sender.queue.empty() and not sender._retry
 
 
@@ -476,8 +477,8 @@ async def test_a_claim_survives_an_unexpected_send_error():
 
 
 async def test_a_non_claim_is_dropped_after_an_unexpected_send_error():
-    sender = notifier(ValueError("boom"), ValueError("boom"))
-    sender.notify("at_risk", "two", "r2")
+    sender = notifier(ValueError("boom"), ValueError("boom"), new_campaign=True)
+    sender.notify("new_campaign", "two", "r2")
     task = asyncio.create_task(sender.run())
     try:
         await until(lambda: len(sender.session.posts) >= 2)
@@ -517,13 +518,14 @@ async def test_kick_trouble_after_30_min(tmp_path):
     miner._check_kick_trouble()
     miner._check_kick_trouble()  # sent once
     assert len(trouble(miner)) == 1
-    await miner._refresh()  # the next good refresh clears it
+    await miner._refresh()  # the next good refresh withdraws it
+    assert trouble(miner) == []
     miner.clock[0] = 1800 + 1799
     miner._check_kick_trouble()
-    assert len(trouble(miner)) == 1
+    assert trouble(miner) == []
     miner.clock[0] = 1800 + 1800
     miner._check_kick_trouble()
-    assert len(trouble(miner)) == 2
+    assert len(trouble(miner)) == 1
 
 
 async def test_kick_trouble_not_right_after_a_resume(tmp_path):
@@ -553,15 +555,16 @@ async def test_a_403_goes_out_as_kick_trouble_without_a_mention(tmp_path):
     miner.settings.discord_url = URL
     miner.settings.discord_mention = USER
     miner.refresh_every = 0
+    frozen_clock(miner)
     await miner._kick_backoff(KickError(403), None)
+    miner._pass_done(False)  # a good pass between two tries does not end it
     await miner._kick_backoff(KickError(403), None)  # sent once
     [body] = queued_payloads(miner)
     assert body["embeds"][0]["title"] == "Kick trouble"
     assert "content" not in body and body["allowed_mentions"] == {"parse": []}
     miner.discord.queue.get_nowait()
-    miner._pass_done(
-        False
-    )  # a pass without a KickError ends the outage: the next 403 is sent again
+    miner.clock[0] += 1800  # half an hour without a 403 ends it: the next one is sent again
+    miner._pass_done(False)
     await miner._kick_backoff(KickError(403), None)
     assert [b["embeds"][0]["title"] for b in queued_payloads(miner)] == ["Kick trouble"]
 

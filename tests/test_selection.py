@@ -1,13 +1,15 @@
+import json
 import random
 from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
 from src import selection
 from src.kick.http import KickError
-from src.kick.models import Campaign, ChannelInfo, LiveChannel, Reward
+from src.kick.models import Campaign, ChannelInfo, LiveChannel, Reward, parse_campaigns
 from src.selection import (
     FINISH_GRACE,
     FOLLOWED_EXTRA,
@@ -2267,3 +2269,20 @@ def test_needs_not_started_is_empty():
         connect_url="https://x.example",
     )
     assert needs_of(c, refused={"a"}) == ""
+
+
+def test_a_small_reward_listed_after_a_big_one_is_the_next_reward():
+    # Kick's order in fixtures/campaigns.json: this campaign lists 120 minutes before 60.
+    listed = parse_campaigns(
+        json.loads((Path(__file__).parent / "fixtures" / "campaigns.json").read_text())
+    )
+    pack = next(c for c in listed if c.name == "Kick + Rust Wallpaper Pack")
+    now = pack.ends_at - timedelta(minutes=90)  # the 60 still fit, the 120 do not
+    pack = replace(pack, status="active")
+    assert next_reward(pack).required_units == 60
+    assert can_finish(pack, now, frozenset())
+    # it ends first and can finish, so it goes before a campaign with weeks left
+    long = replace(
+        camp("long", rewards=[Reward("w", "W", "", 1500)]), ends_at=now + timedelta(days=30)
+    )
+    assert [c.name for c in eligible([long, pack], set(), now)] == [pack.name, "long"]

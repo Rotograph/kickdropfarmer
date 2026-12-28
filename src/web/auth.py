@@ -55,8 +55,8 @@ CSP = (
 )
 AUTH_TEXT = {
     "title": "Dashboard password",
-    "help": "Protect this dashboard with one password. Changing it signs out other sessions. Disabling protection clears the password.",
-    "login_title": "Unlock dashboard",
+    "help": "Changing the password signs out other sessions. Disabling protection clears it.",
+    "login_title": "Log in",
     "password": "Password",
     "remember": "Remember me for 30 days",
     "login": "Log in",
@@ -170,7 +170,7 @@ class WebAuth:
         salt = salt or secrets.token_hex(16)
         # OWASP's 32 MiB / parallelization 3 scrypt configuration.
         key = hashlib.scrypt(
-            password.encode(),
+            password.encode("utf-8", "surrogatepass"),  # half an emoji is legal JSON
             salt=bytes.fromhex(salt),
             n=2**15,
             r=8,
@@ -194,6 +194,15 @@ class WebAuth:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         write_json(self.path, {"version": 1, "password_hash": password_hash, "sessions": sessions})
         self.password_hash, self.sessions = password_hash, sessions
+
+    def keep(self, sessions: dict[str, float]) -> None:
+        """Change the sessions only. A disk that refuses the write (full, read-only) must not keep
+        the owner out or a logged-out session alive: then they change for this run alone."""
+        try:
+            self.save(self.password_hash, sessions)
+        except OSError as error:
+            log.warning("Could not save the dashboard sessions: %s", type(error).__name__)
+            self.sessions = sessions
 
     def limit(self, request: Request, attempts: deque | None = None) -> None:
         """attempts: the bucket; the password login's by default, the helper upload has its own
@@ -263,6 +272,7 @@ class AuthMiddleware:
         "/static/auth.js",
         "/static/styles.css",
         "/static/favicon.svg",
+        "/static/fonts/sofia-sans-semi-condensed-latin.woff2",
     }
 
     def __init__(self, app: ASGIApp, auth: WebAuth):
@@ -451,7 +461,7 @@ class AuthAPI:
             token, sessions = self.auth.new_session()
             # A successful login rotates this browser's previous session.
             sessions.pop(self.auth.digest(self.auth.token(request.scope)), None)
-            self.auth.save(self.auth.password_hash, sessions)
+            self.auth.keep(sessions)
             await self.sio.prune()
             return self.auth.response(request, token, data.remember)
 
@@ -459,7 +469,7 @@ class AuthAPI:
         async with self.auth.lock:
             sessions = self.auth.sessions.copy()
             sessions.pop(self.auth.digest(self.auth.token(request.scope)), None)
-            self.auth.save(self.auth.password_hash, sessions)
+            self.auth.keep(sessions)
             await self.sio.prune()
             return self.auth.response(request)
 

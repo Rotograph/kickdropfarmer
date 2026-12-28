@@ -3,9 +3,11 @@
 
 import asyncio
 import json
+import re
 import socket
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -16,7 +18,7 @@ from starlette.requests import Request
 from starlette.websockets import WebSocketDisconnect
 
 from src.web.app import create_app
-from src.web.auth import AUTH_TEXT, AuthSocketServer, WebAuth
+from src.web.auth import AUTH_TEXT, AuthMiddleware, AuthSocketServer, WebAuth
 from src.web.origin import DashboardOrigin
 from src.web.state import LogBuffer
 
@@ -100,9 +102,27 @@ class TestDashboardAuth:
             "/static/auth.js",
             "/static/styles.css",
             "/static/favicon.svg",
+            "/static/fonts/sofia-sans-semi-condensed-latin.woff2",
             "/api/auth/status",
         ):
             assert protected.get(path).status_code == 200, path
+
+    def test_font_has_a_font_type_without_help_of_the_system(self, protected, monkeypatch):
+        # Python 3.13 (the image) does not know .woff2, and Alpine has no mime.types.
+        monkeypatch.setattr("starlette.responses.guess_type", lambda _: (None, None))
+        response = protected.get("/static/fonts/sofia-sans-semi-condensed-latin.woff2")
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "font/woff2"
+
+    def test_everything_the_sign_in_page_loads_is_public(self):
+        web = Path(__file__).parents[1] / "web"
+        page = (web / "login.html").read_text(encoding="utf-8")
+        css = (web / "static/styles.css").read_text(encoding="utf-8")
+        loaded = re.findall(r'(?:src|href)="(/[^"?]+)', page)
+        loaded += ["/static/" + url for url in re.findall(r'url\("([^"]+)"\)', css)]
+        assert any(path.endswith(".woff2") for path in loaded)
+        assert set(loaded) <= AuthMiddleware.PUBLIC
+        assert all((web / path.lstrip("/")).is_file() for path in loaded)
 
     def test_wrong_password_and_cookie_tampering(self, protected):
         assert login(protected, password="wrong").status_code == 401
@@ -684,3 +704,6 @@ class TestAuthStorageAndSockets:
 
     def test_auth_text(self):
         assert "invalid_password" in AUTH_TEXT and "request_failed" in AUTH_TEXT
+        assert AUTH_TEXT["help"] == (
+            "Changing the password signs out other sessions. Disabling protection clears it."
+        )

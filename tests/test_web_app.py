@@ -1307,6 +1307,24 @@ def test_snapshot_queue_rows_carry_the_deadline_flags(fake_miner, fake_login):
     assert [q["blocker"] for q in queue] == ["", "Camp a", "", ""]
 
 
+def test_last_claim_is_not_a_reward_claimed_outside_the_miner(fake_miner, fake_login):
+    # Kick imports carry the time the miner first saw them, not the time of the claim.
+    fake_miner.claims = [
+        {"at": "2026-10-14T10:00:00+00:00", "campaign": "Old", "reward": "Hat", "source": "kick"},
+        {
+            "at": "2026-10-06T10:00:00+00:00",
+            "campaign": "Camp",
+            "reward": "Skin",
+            "source": "miner",
+        },
+    ]
+    data = snapshot(fake_miner, fake_login, LogBuffer())
+    assert data["last_claim"]["reward"] == "Skin"
+    assert data["claims_count"] == 2 and data["claims_latest"].startswith("2026-10-14")
+    del fake_miner.claims[1]
+    assert snapshot(fake_miner, fake_login, LogBuffer())["last_claim"] is None
+
+
 def test_snapshot_channels_queue_and_last_claim(fake_miner, fake_login):
     reward = Reward("r1", "Skin", "img", 120, progress=0.5)
     camp_ = Campaign("c1", "Camp", "active", None, None, 1, "Game", "", [reward], ["s", "b", "n"])
@@ -1596,6 +1614,18 @@ def test_helper_upload_wrong_or_missing_code(authed, fake_miner, wrong):
     assert fake_miner.calls == []
     # a wrong guess does not consume the real code
     assert authed.post("/api/session/helper/upload", json=helper_body(code)).status_code == 200
+
+
+@pytest.mark.parametrize("action", ["change", "disable"])
+def test_helper_code_ends_with_the_password_it_was_made_under(authed, fake_miner, action):
+    code = helper_code(authed)
+    new = "another password only"
+    body = {"action": action, "current_password": "test password only"}
+    if action == "change":
+        body |= {"password": new, "confirm_password": new}
+    assert authed.post("/api/auth/settings", json=body).status_code == 200
+    response = authed.post("/api/session/helper/upload", json=helper_body(code))
+    assert response.status_code == 401 and fake_miner.calls == []
 
 
 def test_helper_upload_without_issued_code(authed, fake_miner):
